@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 mod retire;
+mod resend;
+pub use resend::ResendRefusal;
 
 const MAX_TRACKED_NONCES: usize = 256;
 

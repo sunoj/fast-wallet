@@ -24,6 +24,8 @@ use tokio::sync::Semaphore;
 use tracing::info;
 
 mod gap_fill;
+mod resend;
+pub use resend::ResendOutcome;
 
 /// Gas fetch serializer - uses double-checked locking to ensure only one RPC call
 /// is made when multiple concurrent requests need gas prices.
