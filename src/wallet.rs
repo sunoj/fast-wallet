@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::info;
 
+mod gap_fill;
+
 /// Gas fetch serializer - uses double-checked locking to ensure only one RPC call
 /// is made when multiple concurrent requests need gas prices.
 struct GasFetchSerializer {
@@ -343,7 +345,9 @@ pub struct NonceHealth {
     pub inflight_count: usize,
     /// Lowest unresolved local ledger entry at or above `chain_next`.
     pub lowest_unresolved: Option<InflightNonceSnapshot>,
-    /// Whether the local nonce is ahead of chain with a stranded entry behind it.
+    /// Whether the local nonce is ahead of chain with a stranded entry behind it,
+    /// or the chain's next nonce is a released local gap below a nonce already
+    /// sent (see [`FastWallet::fill_nonce_gaps`]).
     pub stalled: bool,
 }
 
@@ -474,7 +478,8 @@ pub enum ReplaceOutcome {
     /// Not in a head-of-line stall (chain disagrees `chain_next` is next, or this
     /// nonce was already replaced within [`STALL_REPLACE_WINDOW`]). No action taken.
     NotStalled,
-    /// No unresolved in-flight nonce at or above `chain_next`. No action taken.
+    /// No unresolved in-flight nonce at or above `chain_next`, or `chain_next` is a
+    /// released local gap with no sent nonce above it. No action taken.
     NoCandidate,
     /// A concurrent reservation/external consumption moved the local counter behind
     /// `chain_next`; replacing would be unsafe. No action taken.
@@ -675,9 +680,18 @@ impl FastWallet {
     /// [`replace_stalled_nonce`](Self::replace_stalled_nonce) instead, which is
     /// safe precisely because it replaces the stuck nonce rather than rewinding
     /// past live broadcasts.
-    #[inline]
+    ///
+    /// A rewind marks the in-flight records at and above `chain_nonce` released
+    /// (reason `"recovered"`), on the caller's proof that none of them is live:
+    /// they leave `inflight_count` and `lowest_unresolved`, and no longer count
+    /// as sent for [`fill_nonce_gaps`](Self::fill_nonce_gaps). The rewind and
+    /// the release hold the ledger lock together, so a nonce signed after them
+    /// is recorded as a new attempt. A send of bytes signed before the rewind
+    /// stays released in the ledger until an endpoint accepts it.
     pub fn recover_stalled(&self, chain_nonce: u64) -> bool {
-        self.nonce_manager.recover_stalled(chain_nonce)
+        self.inflight_nonces.rewind_and_retire(chain_nonce, || {
+            self.nonce_manager.recover_stalled(chain_nonce)
+        })
     }
 
     /// Get RPC client reference.
@@ -978,7 +992,9 @@ impl FastWallet {
 
     /// Cancel a preheated context (return the nonce)
     ///
-    /// Call this if you preheated but decided not to send the transaction.
+    /// Call this if you preheated but decided not to send the transaction. As
+    /// with [`release_nonce`](Self::release_nonce), call
+    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) afterwards.
     pub fn cancel_preheat(&self, ctx: PreheatedContext) {
         ctx.release_reservation();
     }
@@ -988,10 +1004,15 @@ impl FastWallet {
     /// the send completes. A `Broadcasting` reservation's `Drop` is a no-op
     /// (left for chain sync), so dropping the context will NOT release a nonce
     /// that is bound to a signed, soon-to-be-broadcast transaction. Chain
-    /// reconciliation owns it after that transition. Returns Err if the
-    /// reservation was already finalized.
+    /// reconciliation owns it after that transition. The nonce then counts as
+    /// sent for [`fill_nonce_gaps`](Self::fill_nonce_gaps) and the health check.
+    /// Returns Err if the reservation was already finalized.
     pub fn mark_preheat_broadcasting(&self, ctx: &PreheatedContext) -> WalletResult<()> {
-        ctx.mark_broadcasting()
+        ctx.mark_broadcasting()?;
+        if let Some(nonce) = ctx.reserved_nonce() {
+            self.inflight_nonces.mark_handed(nonce);
+        }
+        Ok(())
     }
 
     /// Commit a preheated context after an externally managed broadcast succeeds.
@@ -1003,6 +1024,8 @@ impl FastWallet {
     }
 
     /// Release a preheated context before broadcasting its signed transaction.
+    /// As with [`release_nonce`](Self::release_nonce), call
+    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) afterwards.
     pub fn release_preheat(&self, ctx: &PreheatedContext) {
         let nonce = ctx.reserved_nonce();
         if ctx.release_reservation() {
@@ -1427,7 +1450,9 @@ impl FastWallet {
 
     /// Release a reserved nonce number back to the recycling pool.
     ///
-    /// Call this if you reserved a nonce but decided not to use it.
+    /// Call this if you reserved a nonce but decided not to use it. A released
+    /// nonce below one already sent blocks that send in the node's queue; call
+    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) after the release to fill it.
     #[inline]
     pub fn release_nonce(&self, nonce: u64) {
         self.nonce_manager.release(nonce);
@@ -1609,11 +1634,17 @@ impl FastWallet {
         .map_err(|_| WalletError::RpcError("Semaphore closed".to_string()))?;
 
         let hex_tx = tx.to_hex();
-        if let Some(batch_client) = &self.batch_client {
-            batch_client.broadcast_transaction(&hex_tx).await
-        } else {
-            self.rpc_client.send_raw_transaction(&hex_tx).await
-        }
+        self.inflight_nonces.mark_handed(tx.nonce());
+        let send = async {
+            if let Some(batch_client) = &self.batch_client {
+                batch_client.broadcast_transaction(&hex_tx).await
+            } else {
+                self.rpc_client.send_raw_transaction(&hex_tx).await
+            }
+        };
+        // A released gap below this nonce would hold it in the node's queue.
+        let (result, ()) = tokio::join!(send, self.fill_gaps_beside_send());
+        result
     }
 
     async fn broadcast_signed_result(
@@ -1632,11 +1663,18 @@ impl FastWallet {
         let semaphore_wait_ms = semaphore_started.elapsed().as_millis() as u64;
 
         let hex_tx = tx.to_hex();
-        let result = if let Some(batch_client) = &self.batch_client {
-            batch_client.broadcast_transaction_observed(&hex_tx, tx.hash()).await
-        } else {
-            self.rpc_client.send_raw_transaction_detailed(&hex_tx).await
+        self.inflight_nonces.mark_handed(tx.nonce());
+        let send = async {
+            if let Some(batch_client) = &self.batch_client {
+                batch_client
+                    .broadcast_transaction_observed(&hex_tx, tx.hash())
+                    .await
+            } else {
+                self.rpc_client.send_raw_transaction_detailed(&hex_tx).await
+            }
         };
+        // A released gap below this nonce would hold it in the node's queue.
+        let (result, ()) = tokio::join!(send, self.fill_gaps_beside_send());
 
         result.map(|mut send_result| {
             send_result.sign_ms = sign_ms;
@@ -1665,6 +1703,7 @@ impl FastWallet {
         if is_definitive_precheck_rejection(error) && ctx.release_rejected_broadcast() {
             self.inflight_nonces
                 .mark_released(tx.nonce(), "definitive_precheck_rejection");
+            self.fill_gaps_beside_send().await;
         } else {
             self.recover_nonce_error(error).await;
         }
@@ -1684,6 +1723,13 @@ impl FastWallet {
     /// Recycling assumes this is the nonce's first broadcast: a definitively rejected
     /// replacement at a nonce whose original was accepted would recycle a live nonce,
     /// so send replacements through `replace_stalled_nonce`, not this method.
+    ///
+    /// Beside the broadcast, and again after a definitive rejection, every send
+    /// method fills a released gap below a sent nonce with a self-transfer (see
+    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps)); without such a gap this costs
+    /// no RPC request. Each of the two fills is bounded by the broadcast send
+    /// timeout, so a definitively rejected send can return up to two such bounds
+    /// after its own broadcast ends. A fill's outcome never changes the send's result.
     pub async fn send_signed(&self, tx: &Transaction) -> WalletResult<B256> {
         self.record_broadcast_candidate(tx);
         let result = self.broadcast_signed_hash(tx).await;
@@ -1697,6 +1743,7 @@ impl FastWallet {
                 self.nonce_manager.release(tx.nonce());
                 self.inflight_nonces
                     .mark_released(tx.nonce(), "definitive_precheck_rejection");
+                self.fill_gaps_beside_send().await;
             }
             Err(e) => {
                 // Nonce-drift recovery. Both "too low" (we replayed an already-mined
@@ -1737,6 +1784,7 @@ impl FastWallet {
                 self.nonce_manager.release(tx.nonce());
                 self.inflight_nonces
                     .mark_released(tx.nonce(), "definitive_precheck_rejection");
+                self.fill_gaps_beside_send().await;
             }
             Err(e) => {
                 self.recover_nonce_error(e).await;
@@ -1863,7 +1911,12 @@ impl FastWallet {
             .inflight_nonces
             .lowest_unresolved_at_or_above(chain_next);
         let inflight_count = self.inflight_nonces.unresolved_count();
-        let stalled = nonce_stalled(effective_next, chain_next, lowest_unresolved.as_ref());
+        let handed_above = self
+            .inflight_nonces
+            .lowest_handed_unresolved_above(chain_next)
+            .is_some();
+        let stalled = nonce_stalled(effective_next, chain_next, lowest_unresolved.as_ref())
+            || gap_fill::gap_stalled(gap_count, effective_next, chain_next, handed_above);
         Ok(NonceHealth {
             current,
             effective_next,
@@ -1884,6 +1937,12 @@ impl FastWallet {
     /// any) and the cancel share the nonce, so at most one mines and the queue
     /// advances regardless.
     ///
+    /// When `chain_next` is a released local gap, the cancel claims the gap first,
+    /// so no reservation can hand it out, and is sent only when a nonce above it
+    /// was already sent; otherwise the gap goes back and the outcome is
+    /// `NoCandidate`. The cancel then fills the gap and the queue above it moves.
+    /// The fee basis is the lowest sent nonce above the gap.
+    ///
     /// Safety: acts only when the chain agrees `chain_next` is next (pending-tag
     /// proof via `eth_getTransactionCount(latest)`), never targets a nonce below
     /// `chain_next` (already mined), aborts if a concurrent reservation/external
@@ -1901,10 +1960,10 @@ impl FastWallet {
     ///   nonce-too-low rejection of the cancel, never a double-spend (same nonce ⇒
     ///   ≤1 mines). Callers wanting a stronger gate should corroborate with a streak
     ///   and the in-flight ledger age before calling.
-    /// - The cancel only acts when the lowest unresolved in-flight nonce equals
-    ///   `chain_next`. A stall where `chain_next` is a released LOCAL gap (nothing
-    ///   in flight there) is left to the [`recover_stalled`](Self::recover_stalled)
-    ///   rewind path, which is the correct tool for the dropped-reservation case.
+    /// - Apart from a released gap at `chain_next`, the cancel only acts when the
+    ///   lowest unresolved in-flight nonce equals `chain_next`. A local counter
+    ///   ahead of the chain with nothing in flight and no gap (a dropped
+    ///   reservation) is left to the [`recover_stalled`](Self::recover_stalled) rewind.
     /// - LEDGER CONTRACT: the stranded fee basis comes from the in-flight ledger,
     ///   which is authoritative ONLY for nonces broadcast through this wallet's send
     ///   methods ([`send`](Self::send) / [`send_signed`](Self::send_signed) /
@@ -1941,12 +2000,19 @@ impl FastWallet {
             return Ok(ReplaceOutcome::NotStalled);
         }
 
-        // The HEAD itself must be the stuck in-flight tx. Requiring the lowest
-        // unresolved nonce to equal `chain_next` (not merely be >= it) proves
-        // `chain_next` is genuinely in-flight — NOT a released local gap that a
-        // concurrent `sign()` could hand out, which would race our cancel. It also
-        // gives us the stranded tx's own fee for the RBF-correct bump below.
+        // A released local gap at the head is claimed before anything else, so a
+        // concurrent `sign()` cannot hand it out and race the cancel. The ledger
+        // alone cannot tell: a reservation dropped while held leaves its entry
+        // `Signed` although the tracker holds the nonce as a gap.
         self.inflight_nonces.prune_consumed(chain_next);
+        if let Some(outcome) = self.replace_gap_at_head(chain_next, tip_bump_bps).await? {
+            return Ok(outcome);
+        }
+
+        // Otherwise the HEAD itself must be the stuck in-flight tx. Requiring the
+        // lowest unresolved nonce to equal `chain_next` (not merely be >= it)
+        // proves `chain_next` is in flight. It also gives us the stranded tx's own
+        // fee for the RBF-correct bump below.
         let candidate = self.lowest_unresolved_inflight(chain_next);
         let stranded = match candidate {
             Some(snap) if snap.nonce == chain_next => snap,

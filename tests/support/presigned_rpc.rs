@@ -3,6 +3,7 @@
 //! Exports RPC, wallet, request, and send helpers using synthetic fixtures.
 
 use alloy::primitives::{keccak256, Address, U256};
+use alloy::rlp::{Decodable, Header};
 use fast_wallet::{FastWallet, FastWalletBuilder, Transaction, TransactionRequest, WalletError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,9 +24,15 @@ pub enum Reply {
     Accept,
 }
 
+/// One `eth_sendRawTransaction`: its raw transaction and the reply the test gives.
+pub struct Sent {
+    pub raw: String,
+    pub reply: oneshot::Sender<Reply>,
+}
+
 pub struct Rpc {
     pub url: String,
-    calls: mpsc::UnboundedReceiver<oneshot::Sender<Reply>>,
+    calls: mpsc::UnboundedReceiver<Sent>,
     task: JoinHandle<()>,
 }
 
@@ -43,10 +50,23 @@ impl Rpc {
     }
 
     pub async fn next_send(&mut self) -> oneshot::Sender<Reply> {
+        self.next_sent().await.reply
+    }
+
+    pub async fn next_sent(&mut self) -> Sent {
         tokio::time::timeout(Duration::from_secs(3), self.calls.recv())
             .await
             .expect("RPC send deadline")
             .expect("RPC send")
+    }
+
+    /// No `eth_sendRawTransaction` arrives within 100 ms.
+    pub async fn assert_no_send(&mut self) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            self.calls.try_recv().is_err(),
+            "unexpected eth_sendRawTransaction"
+        );
     }
 }
 
@@ -56,7 +76,7 @@ impl Drop for Rpc {
     }
 }
 
-async fn serve(stream: TcpStream, sends: mpsc::UnboundedSender<oneshot::Sender<Reply>>) {
+async fn serve(stream: TcpStream, sends: mpsc::UnboundedSender<Sent>) {
     let mut stream = BufReader::new(stream);
     let Some(request) = read_request(&mut stream).await else {
         return;
@@ -65,7 +85,11 @@ async fn serve(stream: TcpStream, sends: mpsc::UnboundedSender<oneshot::Sender<R
     let body = match request["method"].as_str().unwrap() {
         "eth_sendRawTransaction" => {
             let (sender, receiver) = oneshot::channel();
-            if sends.send(sender).is_err() {
+            let raw = request["params"][0]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if sends.send(Sent { raw, reply: sender }).is_err() {
                 return;
             }
             match receiver.await {
@@ -139,4 +163,32 @@ pub fn send(
             wallet.send_signed(&tx).await.map(|_| ())
         }
     })
+}
+
+/// Fields of a raw EIP-1559 transaction.
+#[derive(Debug)]
+pub struct Decoded1559 {
+    pub nonce: u64,
+    pub tip: U256,
+    pub max_fee: U256,
+    pub gas_limit: u64,
+    pub to: Address,
+    pub value: U256,
+}
+
+/// Decode `0x02 || rlp([chainId, nonce, tip, maxFee, gas, to, value, ...])`.
+pub fn decode_1559(raw: &str) -> Decoded1559 {
+    let bytes = hex::decode(raw.strip_prefix("0x").unwrap()).unwrap();
+    assert_eq!(bytes[0], 0x02, "not an EIP-1559 transaction");
+    let mut buf: &[u8] = &bytes[1..];
+    assert!(Header::decode(&mut buf).unwrap().list);
+    let _chain_id = u64::decode(&mut buf).unwrap();
+    Decoded1559 {
+        nonce: u64::decode(&mut buf).unwrap(),
+        tip: U256::decode(&mut buf).unwrap(),
+        max_fee: U256::decode(&mut buf).unwrap(),
+        gas_limit: u64::decode(&mut buf).unwrap(),
+        to: Address::decode(&mut buf).unwrap(),
+        value: U256::decode(&mut buf).unwrap(),
+    }
 }

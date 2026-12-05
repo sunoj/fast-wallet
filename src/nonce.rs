@@ -188,6 +188,27 @@ impl NonceTracker {
         true
     }
 
+    /// Claim the lowest released gap in `range` as a reservation.
+    ///
+    /// Unlike [`reserve`](Self::reserve) this never takes a nonce from the
+    /// high-water mark: without a released gap in `range` it returns `None`
+    /// and changes nothing. The claim takes the same lock as every other
+    /// reservation, so a claimed gap is never handed out a second time.
+    pub(crate) fn reserve_gap_in(
+        self: &Arc<Self>,
+        range: std::ops::Range<u64>,
+    ) -> Option<ReservedNonce> {
+        if self.gap_count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut gaps = self.gaps.lock();
+        let nonce = gaps.range(range).next().copied()?;
+        gaps.remove(&nonce);
+        self.gap_count.fetch_sub(1, Ordering::AcqRel);
+        self.pending_count.fetch_add(1, Ordering::Relaxed);
+        Some(ReservedNonce::new(Arc::clone(self), nonce))
+    }
+
     #[inline(always)]
     fn reserve_next_nonce(&self) -> u64 {
         if self.gap_count.load(Ordering::Relaxed) > 0 {
@@ -327,6 +348,10 @@ impl ReservedNonce {
     ///
     /// Once broadcasting starts, an RPC error cannot prove the transaction was
     /// not accepted by another endpoint. Chain reconciliation owns that nonce.
+    ///
+    /// A released nonce below the high-water mark becomes a reusable gap. A
+    /// higher nonce already in a pool cannot be included until the gap is used;
+    /// `FastWallet::fill_nonce_gaps` fills such a gap with a self-transfer.
     pub fn release(&mut self) -> bool {
         if self.state != ReservedNonceState::Held {
             return false;
@@ -338,12 +363,11 @@ impl ReservedNonce {
 
     /// Release a broadcasting nonce after every endpoint definitively rejected it.
     ///
-    /// The released nonce becomes a reusable gap. If a HIGHER nonce is already
-    /// live in a pool it stays queued behind the gap until the next reservation
-    /// pops and broadcasts the gap nonce; the stall-replace path deliberately
-    /// does not cancel into a released gap (`gap_count > 0` gates the lossy
-    /// rewind), so the heal is "next fill reuses the gap" — strictly better
-    /// than the pre-fix behavior of burning the nonce.
+    /// The released nonce becomes a reusable gap. A HIGHER nonce already live in
+    /// a pool stays queued behind the gap until the gap is used: by the next
+    /// reservation, by `FastWallet::fill_nonce_gaps` (which the wallet's send
+    /// methods run after a definitive rejection), or by
+    /// `FastWallet::replace_stalled_nonce` when the gap is the chain's next nonce.
     pub fn release_rejected_broadcast(&mut self) -> bool {
         if self.state != ReservedNonceState::Broadcasting {
             return false;
@@ -584,7 +608,17 @@ impl SingleAddressNonceManager {
     pub fn gap_count(&self) -> u64 {
         self.tracker.gap_count()
     }
+
+    /// Claim the lowest released gap in `range`. See [`NonceTracker::reserve_gap_in`].
+    #[inline]
+    pub(crate) fn reserve_gap_in(&self, range: std::ops::Range<u64>) -> Option<ReservedNonce> {
+        self.tracker.reserve_gap_in(range)
+    }
 }
+
+#[cfg(test)]
+#[path = "nonce_gap_claim_tests.rs"]
+mod gap_claim_tests;
 
 #[cfg(test)]
 mod tests {
