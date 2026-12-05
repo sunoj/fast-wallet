@@ -35,8 +35,9 @@ Started at 0.2.1; earlier releases are recorded only in git tags and commit mess
   - `send_signed`, `send_signed_detailed`, `send_with_preheat`,
     `send_with_preheat_detailed`, `send_optimistic_with_preheat` and the methods built on
     them run `fill_nonce_gaps` beside each broadcast and again after a definitive
-    rejection. The fill is bounded by `broadcast_send_timeout`, and its outcome does not
-    change the send's result.
+    rejection. Each fill is bounded by `broadcast_send_timeout`, so a definitively rejected
+    send can return up to two such bounds after its own broadcast ends; a fill's outcome
+    does not change the send's result.
 
 ## [0.3.1] - 2026-11-14
 

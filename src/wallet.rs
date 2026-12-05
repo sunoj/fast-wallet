@@ -1713,8 +1713,9 @@ impl FastWallet {
     /// Beside the broadcast, and again after a definitive rejection, every send
     /// method fills a released gap below a sent nonce with a self-transfer (see
     /// [`fill_nonce_gaps`](Self::fill_nonce_gaps)); without such a gap this costs
-    /// no RPC request. The fill is bounded by the broadcast send timeout, and its
-    /// outcome never changes the send's result.
+    /// no RPC request. Each of the two fills is bounded by the broadcast send
+    /// timeout, so a definitively rejected send can return up to two such bounds
+    /// after its own broadcast ends. A fill's outcome never changes the send's result.
     pub async fn send_signed(&self, tx: &Transaction) -> WalletResult<B256> {
         self.record_broadcast_candidate(tx);
         let result = self.broadcast_signed_hash(tx).await;
