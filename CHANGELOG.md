@@ -40,6 +40,9 @@ Started at 0.2.1; earlier releases are recorded only in git tags and commit mess
     does not change the send's result.
   - `mark_preheat_broadcasting` records the nonce as sent, so a nonce broadcast outside
     the wallet counts for the health check and for fills.
+  - A `recover_stalled` rewind marks the in-flight records at and above the rewound nonce
+    released, so a rewound attempt no longer counts in `inflight_count`,
+    `lowest_unresolved` or as sent for fills.
   - `stalled` can now be true while `gap_count > 0` and `chain_latest == chain_next`.
     `replace_stalled_nonce` clears that state. A `recover_stalled` rewind in that state
     moves the counter below the sent nonce queued in the node, so the wallet hands that

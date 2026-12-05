@@ -180,9 +180,8 @@ impl FastWallet {
         };
         let tx_hash = tx.hash();
         claim.mark_broadcasting();
-        // The claim proves the previous attempt at this nonce ended, even when it
-        // left its record `Signed` (a held reservation dropped): the fill is a new
-        // attempt and its age starts now.
+        // The fill is a new attempt at this nonce, even when the previous one left
+        // its record `Signed` (a held reservation dropped): its age starts now.
         self.inflight_nonces.mark_released(nonce, "gap_claimed");
         self.inflight_nonces
             .record_signed(nonce, tx_hash, Some(fees.max_fee), Some(fees.tip));

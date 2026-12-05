@@ -680,9 +680,18 @@ impl FastWallet {
     /// [`replace_stalled_nonce`](Self::replace_stalled_nonce) instead, which is
     /// safe precisely because it replaces the stuck nonce rather than rewinding
     /// past live broadcasts.
-    #[inline]
+    ///
+    /// A rewind marks the in-flight records at and above `chain_nonce` released
+    /// (reason `"recovered"`), on the caller's proof that none of them is live:
+    /// they leave `inflight_count` and `lowest_unresolved`, and no longer count
+    /// as sent for [`fill_nonce_gaps`](Self::fill_nonce_gaps). The rewind and
+    /// the release hold the ledger lock together, so a nonce signed after them
+    /// is recorded as a new attempt. A send of bytes signed before the rewind
+    /// stays released in the ledger until an endpoint accepts it.
     pub fn recover_stalled(&self, chain_nonce: u64) -> bool {
-        self.nonce_manager.recover_stalled(chain_nonce)
+        self.inflight_nonces.rewind_and_retire(chain_nonce, || {
+            self.nonce_manager.recover_stalled(chain_nonce)
+        })
     }
 
     /// Get RPC client reference.

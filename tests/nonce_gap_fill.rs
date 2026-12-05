@@ -153,3 +153,64 @@ async fn a_nonce_marked_broadcasting_counts_as_sent() {
     assert!(sent.reply.send(Reply::Accept).is_ok());
     assert_eq!(filling.await.unwrap().unwrap().len(), 1);
 }
+
+/// Records marked sent before a rewind are dead by the rewind's proof: a gap
+/// released after it, below a nonce held but never sent, is not filled.
+#[tokio::test]
+async fn a_rewind_retires_the_records_marked_sent_above_it() {
+    let mut rpc = Rpc::start().await;
+    let wallet = wallet(&rpc, vec![]);
+    for _ in 0..2 {
+        let ctx = wallet.preheat(false).await.unwrap();
+        wallet.sign_with_preheat(&ctx, request()).unwrap();
+        wallet.mark_preheat_broadcasting(&ctx).unwrap();
+    }
+    assert!(wallet.recover_stalled(NONCE));
+
+    let below = wallet.preheat(false).await.unwrap();
+    let held = wallet.preheat(false).await.unwrap();
+    wallet.release_preheat(&below);
+    assert_eq!(wallet.effective_next_nonce(), NONCE);
+
+    assert!(!wallet.nonce_health_check().await.unwrap().stalled);
+    assert!(fill(&wallet).await.unwrap().unwrap().is_empty());
+    rpc.assert_no_send().await;
+    drop(held);
+}
+
+/// A nonce signed and sent again after a rewind is a new attempt, even with
+/// byte-identical bytes: a gap released below it is filled.
+#[tokio::test]
+async fn a_nonce_sent_again_after_a_rewind_counts_as_sent() {
+    let mut rpc = Rpc::start().await;
+    let wallet = wallet(&rpc, vec![]);
+    let first = wallet.preheat(false).await.unwrap();
+    wallet.sign_with_preheat(&first, request()).unwrap();
+    wallet.mark_preheat_broadcasting(&first).unwrap();
+    let second = wallet.preheat(false).await.unwrap();
+    let dead = wallet
+        .sign_with_preheat(&second, stranded_request())
+        .unwrap();
+    wallet.mark_preheat_broadcasting(&second).unwrap();
+    assert!(wallet.recover_stalled(NONCE));
+
+    let below = wallet.preheat(false).await.unwrap();
+    let above = wallet.preheat(false).await.unwrap();
+    let again = wallet
+        .sign_with_preheat(&above, stranded_request())
+        .unwrap();
+    assert_eq!(again.hash(), dead.hash());
+    wallet.mark_preheat_broadcasting(&above).unwrap();
+    let sending = send(&wallet, &again, false);
+    assert!(rpc.next_send().await.send(Reply::Accept).is_ok());
+    sending.await.unwrap().unwrap();
+    wallet.commit_preheat(&above);
+    wallet.release_preheat(&below);
+
+    assert!(wallet.nonce_health_check().await.unwrap().stalled);
+    let filling = fill(&wallet);
+    let sent = rpc.next_sent().await;
+    assert_fill(&wallet, &sent.raw, NONCE);
+    assert!(sent.reply.send(Reply::Accept).is_ok());
+    assert_eq!(filling.await.unwrap().unwrap().len(), 1);
+}
