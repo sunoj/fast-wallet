@@ -1620,11 +1620,17 @@ impl FastWallet {
         .map_err(|_| WalletError::RpcError("Semaphore closed".to_string()))?;
 
         let hex_tx = tx.to_hex();
-        if let Some(batch_client) = &self.batch_client {
-            batch_client.broadcast_transaction(&hex_tx).await
-        } else {
-            self.rpc_client.send_raw_transaction(&hex_tx).await
-        }
+        self.inflight_nonces.mark_handed(tx.nonce());
+        let send = async {
+            if let Some(batch_client) = &self.batch_client {
+                batch_client.broadcast_transaction(&hex_tx).await
+            } else {
+                self.rpc_client.send_raw_transaction(&hex_tx).await
+            }
+        };
+        // A released gap below this nonce would hold it in the node's queue.
+        let (result, ()) = tokio::join!(send, self.fill_gaps_beside_send());
+        result
     }
 
     async fn broadcast_signed_result(
@@ -1643,11 +1649,18 @@ impl FastWallet {
         let semaphore_wait_ms = semaphore_started.elapsed().as_millis() as u64;
 
         let hex_tx = tx.to_hex();
-        let result = if let Some(batch_client) = &self.batch_client {
-            batch_client.broadcast_transaction_observed(&hex_tx, tx.hash()).await
-        } else {
-            self.rpc_client.send_raw_transaction_detailed(&hex_tx).await
+        self.inflight_nonces.mark_handed(tx.nonce());
+        let send = async {
+            if let Some(batch_client) = &self.batch_client {
+                batch_client
+                    .broadcast_transaction_observed(&hex_tx, tx.hash())
+                    .await
+            } else {
+                self.rpc_client.send_raw_transaction_detailed(&hex_tx).await
+            }
         };
+        // A released gap below this nonce would hold it in the node's queue.
+        let (result, ()) = tokio::join!(send, self.fill_gaps_beside_send());
 
         result.map(|mut send_result| {
             send_result.sign_ms = sign_ms;
@@ -1676,6 +1689,7 @@ impl FastWallet {
         if is_definitive_precheck_rejection(error) && ctx.release_rejected_broadcast() {
             self.inflight_nonces
                 .mark_released(tx.nonce(), "definitive_precheck_rejection");
+            self.fill_gaps_beside_send().await;
         } else {
             self.recover_nonce_error(error).await;
         }
@@ -1695,6 +1709,12 @@ impl FastWallet {
     /// Recycling assumes this is the nonce's first broadcast: a definitively rejected
     /// replacement at a nonce whose original was accepted would recycle a live nonce,
     /// so send replacements through `replace_stalled_nonce`, not this method.
+    ///
+    /// Beside the broadcast, and again after a definitive rejection, every send
+    /// method fills a released gap below a sent nonce with a self-transfer (see
+    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps)); without such a gap this costs
+    /// no RPC request. The fill is bounded by the broadcast send timeout, and its
+    /// outcome never changes the send's result.
     pub async fn send_signed(&self, tx: &Transaction) -> WalletResult<B256> {
         self.record_broadcast_candidate(tx);
         let result = self.broadcast_signed_hash(tx).await;
@@ -1708,6 +1728,7 @@ impl FastWallet {
                 self.nonce_manager.release(tx.nonce());
                 self.inflight_nonces
                     .mark_released(tx.nonce(), "definitive_precheck_rejection");
+                self.fill_gaps_beside_send().await;
             }
             Err(e) => {
                 // Nonce-drift recovery. Both "too low" (we replayed an already-mined
@@ -1748,6 +1769,7 @@ impl FastWallet {
                 self.nonce_manager.release(tx.nonce());
                 self.inflight_nonces
                     .mark_released(tx.nonce(), "definitive_precheck_rejection");
+                self.fill_gaps_beside_send().await;
             }
             Err(e) => {
                 self.recover_nonce_error(e).await;

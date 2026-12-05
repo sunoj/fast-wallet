@@ -80,6 +80,22 @@ impl FastWallet {
         Ok(filled)
     }
 
+    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) beside a send, bounded by the
+    /// broadcast send timeout. Its errors are logged and never reach the send.
+    pub(super) async fn fill_gaps_beside_send(&self) {
+        if self.nonce_manager.gap_count() == 0 {
+            return;
+        }
+        let bound = self.config.broadcast_send_timeout;
+        match tokio::time::timeout(bound, self.fill_nonce_gaps()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "nonce gap fill failed; the gap waits for the next reservation");
+            }
+            Err(_) => tracing::warn!("nonce gap fill timed out; the fill is left to chain sync"),
+        }
+    }
+
     /// The stall-replace step when `chain_next` is a released gap. The claim keeps
     /// any reservation from handing the gap out while the fill is in flight.
     /// `None` when `chain_next` is not a released gap.
@@ -94,7 +110,10 @@ impl FastWallet {
         let Some(mut claim) = self.nonce_manager.reserve_gap_in(chain_next..end) else {
             return Ok(None);
         };
-        let Some(stranded) = self.inflight_nonces.lowest_handed_unresolved_above(chain_next) else {
+        let Some(stranded) = self
+            .inflight_nonces
+            .lowest_handed_unresolved_above(chain_next)
+        else {
             claim.release();
             return Ok(Some(ReplaceOutcome::NoCandidate));
         };
@@ -199,8 +218,14 @@ mod tests {
     #[test]
     fn a_gap_at_the_chain_head_stalls_only_a_sent_nonce_above_it() {
         assert!(gap_stalled(1, 42, 42, true));
-        assert!(!gap_stalled(1, 42, 42, false), "a held presign above sits in no pool");
-        assert!(!gap_stalled(0, 42, 42, true), "no gap: the head is a fresh nonce");
+        assert!(
+            !gap_stalled(1, 42, 42, false),
+            "a held presign above sits in no pool"
+        );
+        assert!(
+            !gap_stalled(0, 42, 42, true),
+            "no gap: the head is a fresh nonce"
+        );
         assert!(!gap_stalled(1, 43, 42, true), "the gap is above the head");
     }
 }

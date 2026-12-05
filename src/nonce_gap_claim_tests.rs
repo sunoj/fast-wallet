@@ -20,7 +20,10 @@ fn claims_the_lowest_gap_in_range_and_never_the_high_water_mark() {
 
     let mut first = tracker.reserve_gap_in(0..13).expect("gap 11");
     assert_eq!(first.nonce(), 11);
-    assert!(tracker.reserve_gap_in(13..100).is_none(), "no gap at or above 13");
+    assert!(
+        tracker.reserve_gap_in(13..100).is_none(),
+        "no gap at or above 13"
+    );
     let mut second = tracker.reserve_gap_in(12..13).expect("gap 12");
     assert_eq!(second.nonce(), 12);
     assert!(tracker.reserve_gap_in(0..u64::MAX).is_none());
@@ -37,7 +40,11 @@ fn a_released_claim_goes_back_to_the_gap_set() {
     let pending = tracker.pending_count();
 
     let mut claim = tracker.reserve_gap_in(0..13).expect("gap 11");
-    assert_eq!(tracker.pending_count(), pending + 1, "a claim is a reservation");
+    assert_eq!(
+        tracker.pending_count(),
+        pending + 1,
+        "a claim is a reservation"
+    );
     assert!(claim.release());
 
     assert_eq!(tracker.pending_count(), pending);
@@ -54,7 +61,11 @@ fn a_rejected_broadcast_of_a_claim_goes_back_to_the_gap_set() {
     assert!(claim.release_rejected_broadcast());
 
     assert_eq!(tracker.effective_next_nonce(), 11);
-    assert_eq!(tracker.reserve().nonce(), 11, "the next reservation reuses it");
+    assert_eq!(
+        tracker.reserve().nonce(),
+        11,
+        "the next reservation reuses it"
+    );
 }
 
 #[test]

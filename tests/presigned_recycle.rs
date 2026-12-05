@@ -1,6 +1,7 @@
 //! Presigned nonce recycling through real loopback RPC broadcasts.
 //! Definitive rejection frees the gap; uncertain sends and rebroadcasts retain it.
 
+#[allow(dead_code)]
 #[path = "support/presigned_rpc.rs"]
 mod rpc;
 
