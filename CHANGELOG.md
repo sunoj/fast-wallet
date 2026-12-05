@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Started at 0.2.1; earlier releases are recorded only in git tags and commit messages.
 
-## [Unreleased]
+## [0.3.2] - 2026-12-05
 
 ### Added
 
