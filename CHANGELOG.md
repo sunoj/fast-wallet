@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Started at 0.2.1; earlier releases are recorded only in git tags and commit messages.
 
+## [0.3.3] - 2026-12-05
+
+### Added
+
+- `FastWallet::resend_signed(tx, max_age)` broadcasts a transaction's exact signed bytes
+  again, for a send whose first copy may have been dropped from a sequencer queue. It
+  returns `ResendOutcome::Sent` or `ResendOutcome::Refused(ResendRefusal)` and never
+  reserves, releases or resyncs a nonce. It refuses without a network call unless the
+  in-flight ledger holds the nonce unresolved with this hash signed since the nonce was
+  last handed out, every unresolved nonce at or below it is younger than `max_age`, and
+  the allocator still holds the nonce as handed out (`NotTracked`, `Resolved`,
+  `UnknownHash`, `TooOld`, `NotAllocated`). Every hand-out (signing with an automatic
+  nonce, `reserve_nonce`, `preheat`, `preheat_batch`, the lazy reservation of
+  `sign_with_preheat`, and the gap claims of `fill_nonce_gaps` and
+  `replace_stalled_nonce`) retires the hashes signed under the nonce's previous
+  allocation. `NonceTracker::is_allocated` and `SingleAddressNonceManager::is_allocated`
+  report whether a nonce is handed out.
+  Previously released only on the `keep/native-resend-0.2.14` branch.
+
 ## [0.3.2] - 2026-12-05
 
 ### Added
