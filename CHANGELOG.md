@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Started at 0.2.1; earlier releases are recorded only in git tags and commit messages.
 
+## [Unreleased]
+
+### Added
+
+- `FastWallet::fill_nonce_gaps` fills each released nonce gap that sits below a sent nonce
+  with a 0-value 21k-gas EIP-1559 self-transfer at the gap. The fill bids the fees of the
+  lowest sent nonce above the gap, or the network's fees when that transaction is legacy.
+  "Sent" means broadcast through the wallet's send methods or acknowledged with
+  `commit_preheat`. Without such a gap the call returns without an RPC request. A
+  definitively rejected fill returns its nonce to the gap set; any other broadcast error
+  leaves the fill in flight for chain reconciliation. `release_nonce`, `release_preheat`,
+  `cancel_preheat` and a dropped held reservation are synchronous, so a caller that
+  releases a nonce through one of them calls `fill_nonce_gaps` afterwards.
+
+### Fixed
+
+- A nonce released below a sent nonce stayed a gap that only the next reservation reused,
+  and the sent nonce waited behind it in the node's queue. `nonce_health_check` reported
+  the sender as healthy (`effective_next == chain_next`), and `replace_stalled_nonce`
+  returned `NoCandidate`, since no in-flight entry sat at `chain_next`.
+  - `nonce_health_check` reports `stalled` when `chain_next` is a released gap and an
+    unresolved sent nonce sits above it. A signed nonce that was never sent does not count.
+  - `replace_stalled_nonce` first claims a released gap at `chain_next`, so no reservation
+    can hand it out, and broadcasts its cancel there when a sent nonce sits above it.
+    Otherwise the gap goes back and the outcome is `NoCandidate`.
+  - `send_signed`, `send_signed_detailed`, `send_with_preheat`,
+    `send_with_preheat_detailed`, `send_optimistic_with_preheat` and the methods built on
+    them run `fill_nonce_gaps` beside each broadcast and again after a definitive
+    rejection. The fill is bounded by `broadcast_send_timeout`, and its outcome does not
+    change the send's result.
+
 ## [0.3.1] - 2026-11-14
 
 ### Changed
