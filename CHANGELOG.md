@@ -38,6 +38,12 @@ Started at 0.2.1; earlier releases are recorded only in git tags and commit mess
     rejection. Each fill is bounded by `broadcast_send_timeout`, so a definitively rejected
     send can return up to two such bounds after its own broadcast ends; a fill's outcome
     does not change the send's result.
+  - `mark_preheat_broadcasting` records the nonce as sent, so a nonce broadcast outside
+    the wallet counts for the health check and for fills.
+  - `stalled` can now be true while `gap_count > 0` and `chain_latest == chain_next`.
+    `replace_stalled_nonce` clears that state. A `recover_stalled` rewind in that state
+    moves the counter below the sent nonce queued in the node, so the wallet hands that
+    nonce out again.
 
 ## [0.3.1] - 2026-11-14
 

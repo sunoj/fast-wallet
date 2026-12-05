@@ -995,10 +995,15 @@ impl FastWallet {
     /// the send completes. A `Broadcasting` reservation's `Drop` is a no-op
     /// (left for chain sync), so dropping the context will NOT release a nonce
     /// that is bound to a signed, soon-to-be-broadcast transaction. Chain
-    /// reconciliation owns it after that transition. Returns Err if the
-    /// reservation was already finalized.
+    /// reconciliation owns it after that transition. The nonce then counts as
+    /// sent for [`fill_nonce_gaps`](Self::fill_nonce_gaps) and the health check.
+    /// Returns Err if the reservation was already finalized.
     pub fn mark_preheat_broadcasting(&self, ctx: &PreheatedContext) -> WalletResult<()> {
-        ctx.mark_broadcasting()
+        ctx.mark_broadcasting()?;
+        if let Some(nonce) = ctx.reserved_nonce() {
+            self.inflight_nonces.mark_handed(nonce);
+        }
+        Ok(())
     }
 
     /// Commit a preheated context after an externally managed broadcast succeeds.

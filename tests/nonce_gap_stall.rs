@@ -137,17 +137,41 @@ async fn a_preheated_send_above_a_released_gap_fills_the_gap_beside_it() {
     assert_eq!(wallet.effective_next_nonce(), NONCE + 2);
 }
 
-#[tokio::test]
-async fn a_definitive_rejection_below_a_sent_nonce_is_filled() {
+/// How the nonce below the sent one goes out and is definitively rejected.
+#[derive(Clone, Copy)]
+enum RejectedSend {
+    Signed,
+    SignedDetailed,
+    Preheated,
+}
+
+/// NONCE + 1 is sent and accepted; NONCE then goes out by `path` and is
+/// definitively rejected. The gap it leaves is filled before the send returns.
+async fn rejection_below_a_sent_nonce_is_filled(path: RejectedSend) {
     let mut rpc = Rpc::start().await;
     let wallet = wallet(&rpc, vec![]);
-    let below = wallet.sign(request()).unwrap();
+    let (below, ctx) = match path {
+        RejectedSend::Preheated => (None, Some(wallet.preheat(false).await.unwrap())),
+        _ => (Some(wallet.sign(request()).unwrap()), None),
+    };
     let above = wallet.sign(stranded_request()).unwrap();
+    assert_eq!(above.nonce(), NONCE + 1);
     let sending_above = send(&wallet, &above, false);
     assert!(rpc.next_send().await.send(Reply::Accept).is_ok());
     sending_above.await.unwrap().unwrap();
 
-    let sending_below = send(&wallet, &below, true);
+    let sending_below = match (path, below, ctx) {
+        (RejectedSend::Preheated, None, Some(ctx)) => tokio::spawn({
+            let wallet = wallet.clone();
+            async move { wallet.send_with_preheat(&ctx, request()).await.map(|_| ()) }
+        }),
+        (_, Some(below), None) => send(
+            &wallet,
+            &below,
+            matches!(path, RejectedSend::SignedDetailed),
+        ),
+        _ => unreachable!(),
+    };
     assert!(rpc.next_send().await.send(Reply::Error(DEFINITIVE)).is_ok());
     let fill = rpc.next_sent().await;
     assert_fill(&wallet, &fill.raw, NONCE);
@@ -155,5 +179,52 @@ async fn a_definitive_rejection_below_a_sent_nonce_is_filled() {
 
     let error = sending_below.await.unwrap().unwrap_err();
     assert!(error.is_definitive_rejection(), "{error}");
+    assert_eq!(wallet.effective_next_nonce(), NONCE + 2);
+}
+
+#[tokio::test]
+async fn a_definitive_rejection_below_a_sent_nonce_is_filled() {
+    rejection_below_a_sent_nonce_is_filled(RejectedSend::Signed).await;
+}
+
+#[tokio::test]
+async fn a_definitive_detailed_rejection_below_a_sent_nonce_is_filled() {
+    rejection_below_a_sent_nonce_is_filled(RejectedSend::SignedDetailed).await;
+}
+
+#[tokio::test]
+async fn a_definitive_preheated_rejection_below_a_sent_nonce_is_filled() {
+    rejection_below_a_sent_nonce_is_filled(RejectedSend::Preheated).await;
+}
+
+/// A held preheat dropped below a sent nonce: the tracker holds a gap, but the
+/// ledger still reads `Signed` at that nonce.
+#[tokio::test]
+async fn a_dropped_signed_preheat_below_a_sent_nonce_is_replaced_at_the_head() {
+    let mut rpc = Rpc::start().await;
+    let wallet = wallet(&rpc, vec![]);
+    let ctx = wallet.preheat(false).await.unwrap();
+    let held = wallet.sign_with_preheat(&ctx, request()).unwrap();
+    assert_eq!(held.nonce(), NONCE);
+    let above = wallet.sign(stranded_request()).unwrap();
+    let sending = send(&wallet, &above, false);
+    assert!(rpc.next_send().await.send(Reply::Accept).is_ok());
+    sending.await.unwrap().unwrap();
+    drop(ctx);
+
+    assert!(wallet.nonce_health_check().await.unwrap().stalled);
+    let replacing = tokio::spawn({
+        let wallet = wallet.clone();
+        async move { wallet.replace_stalled_nonce(NONCE, 0).await }
+    });
+    let sent = rpc.next_sent().await;
+    assert_fill(&wallet, &sent.raw, NONCE);
+    assert!(sent.reply.send(Reply::Accept).is_ok());
+
+    let outcome = replacing.await.unwrap().unwrap();
+    assert!(
+        matches!(outcome, ReplaceOutcome::Cancelled { nonce: NONCE, .. }),
+        "{outcome:?}"
+    );
     assert_eq!(wallet.effective_next_nonce(), NONCE + 2);
 }

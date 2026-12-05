@@ -14,6 +14,7 @@ use fast_wallet::TransactionRequest;
 use gap::{assert_fill, released_below_sent, stranded_request, STRANDED_MAX_FEE, STRANDED_TIP};
 use rpc::{request, send, wallet, Reply, Rpc, DEFINITIVE, NONCE};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn fill(
     wallet: &Arc<fast_wallet::FastWallet>,
@@ -96,6 +97,59 @@ async fn a_legacy_send_above_a_gap_prices_the_fill_from_the_network() {
         (decoded.tip, decoded.max_fee),
         (U256::from(1u64), U256::from(3u64))
     );
+    assert!(sent.reply.send(Reply::Accept).is_ok());
+    assert_eq!(filling.await.unwrap().unwrap().len(), 1);
+}
+
+/// A held preheat dropped below a sent nonce leaves its ledger record `Signed`;
+/// the fill at that nonce is a new attempt whose age starts at the fill.
+#[tokio::test]
+async fn a_dropped_signed_preheat_below_a_sent_nonce_is_filled_as_a_new_attempt() {
+    let mut rpc = Rpc::start().await;
+    let wallet = wallet(&rpc, vec![]);
+    let ctx = wallet.preheat(false).await.unwrap();
+    wallet.sign_with_preheat(&ctx, request()).unwrap();
+    let above = wallet.sign(stranded_request()).unwrap();
+    let sending = send(&wallet, &above, false);
+    assert!(rpc.next_send().await.send(Reply::Accept).is_ok());
+    sending.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(ctx);
+
+    let filling = fill(&wallet);
+    let sent = rpc.next_sent().await;
+    assert_fill(&wallet, &sent.raw, NONCE);
+    assert!(sent.reply.send(Reply::Accept).is_ok());
+    assert_eq!(filling.await.unwrap().unwrap().len(), 1);
+
+    let entry = wallet.lowest_unresolved_inflight(NONCE).unwrap();
+    assert_eq!(entry.nonce, NONCE);
+    assert!(
+        entry.age < Duration::from_millis(300),
+        "inherited the dropped attempt's age: {entry:?}"
+    );
+}
+
+/// A presigned nonce broadcast outside the wallet counts as sent once it is
+/// marked broadcasting, so a gap released below it is reported and filled.
+#[tokio::test]
+async fn a_nonce_marked_broadcasting_counts_as_sent() {
+    let mut rpc = Rpc::start().await;
+    let wallet = wallet(&rpc, vec![]);
+    let below = wallet.preheat(false).await.unwrap();
+    wallet.sign_with_preheat(&below, request()).unwrap();
+    let above = wallet.preheat(false).await.unwrap();
+    wallet
+        .sign_with_preheat(&above, stranded_request())
+        .unwrap();
+    wallet.mark_preheat_broadcasting(&above).unwrap();
+    wallet.release_preheat(&below);
+
+    assert!(wallet.nonce_health_check().await.unwrap().stalled);
+    let filling = fill(&wallet);
+    let sent = rpc.next_sent().await;
+    let decoded = assert_fill(&wallet, &sent.raw, NONCE);
+    assert_eq!(decoded.tip, U256::from(STRANDED_TIP));
     assert!(sent.reply.send(Reply::Accept).is_ok());
     assert_eq!(filling.await.unwrap().unwrap().len(), 1);
 }
