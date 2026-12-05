@@ -47,6 +47,9 @@ struct InflightNonceRecord {
     release_reason: Option<String>,
     max_fee_seen: Option<U256>,
     max_priority_seen: Option<U256>,
+    /// Signed bytes for this attempt went to an RPC. A signed record without it
+    /// may still be held by its caller and sits in no pool.
+    handed: bool,
 }
 
 /// Keep the larger of an existing tracked fee and a newly observed one.
@@ -75,7 +78,23 @@ impl InflightNonceRecord {
             release_reason: None,
             max_fee_seen: max_fee,
             max_priority_seen: max_priority,
+            handed: false,
         }
+    }
+
+    /// The attempt is unresolved and its bytes went to an RPC, so they may sit
+    /// in a pool. Every broadcast status implies it; `Committed` is the
+    /// acknowledgement of an externally managed broadcast.
+    fn is_handed_unresolved(&self) -> bool {
+        is_unresolved(self.status)
+            && (self.handed
+                || matches!(
+                    self.status,
+                    InflightNonceStatus::BroadcastAccepted
+                        | InflightNonceStatus::MempoolSeen
+                        | InflightNonceStatus::RebroadcastAccepted
+                        | InflightNonceStatus::Committed
+                ))
     }
 
     fn snapshot(&self, now: Instant) -> InflightNonceSnapshot {
@@ -159,6 +178,7 @@ impl InflightNonceLedger {
                     record.release_reason = None;
                     record.first_seen = now;
                     record.accepted_broadcasts = 0;
+                    record.handed = false;
                 }
             })
             .or_insert_with(|| {
@@ -218,6 +238,45 @@ impl InflightNonceLedger {
                 record.status = InflightNonceStatus::Committed;
                 record
             });
+    }
+
+    /// Record that the signed bytes at `nonce` are being handed to an RPC.
+    pub(crate) fn mark_handed(&self, nonce: u64) {
+        let mut records = self.records.lock();
+        let now = self.ledger_now();
+        records
+            .entry(nonce)
+            .and_modify(|record| record.handed = true)
+            .or_insert_with(|| {
+                let mut record = InflightNonceRecord::new(nonce, B256::ZERO, None, None, now);
+                record.tx_hashes.clear();
+                record.handed = true;
+                record
+            });
+    }
+
+    /// Highest unresolved nonce whose bytes went to an RPC.
+    pub(crate) fn highest_handed_unresolved(&self) -> Option<u64> {
+        self.records
+            .lock()
+            .values()
+            .rev()
+            .find(|record| record.is_handed_unresolved())
+            .map(|record| record.nonce)
+    }
+
+    /// Lowest unresolved nonce strictly above `nonce` whose bytes went to an RPC.
+    pub(crate) fn lowest_handed_unresolved_above(
+        &self,
+        nonce: u64,
+    ) -> Option<InflightNonceSnapshot> {
+        let start = nonce.checked_add(1)?;
+        let records = self.records.lock();
+        let now = self.ledger_now();
+        records
+            .range(start..)
+            .find(|(_, record)| record.is_handed_unresolved())
+            .map(|(_, record)| record.snapshot(now))
     }
 
     pub fn mark_mined(&self, nonce: u64, tx_hash: B256) {
@@ -390,6 +449,39 @@ mod tests {
         let snap = ledger.lowest_unresolved_at_or_above(5).unwrap();
         assert_eq!(snap.max_fee_seen, Some(U256::from(100u64)));
         assert_eq!(snap.max_priority_seen, Some(U256::from(10u64)));
+    }
+
+    #[test]
+    fn a_signed_nonce_counts_as_handed_only_once_it_goes_to_an_rpc() {
+        let ledger = InflightNonceLedger::default();
+        ledger.record_signed(5, B256::repeat_byte(1), None, None);
+        ledger.record_signed(6, B256::repeat_byte(2), None, None);
+        assert_eq!(ledger.highest_handed_unresolved(), None, "held, in no pool");
+
+        ledger.mark_handed(5);
+        ledger.mark_broadcast_accepted(6, B256::repeat_byte(2));
+        assert_eq!(ledger.highest_handed_unresolved(), Some(6));
+        assert_eq!(ledger.lowest_handed_unresolved_above(4).unwrap().nonce, 5);
+        assert_eq!(ledger.lowest_handed_unresolved_above(5).unwrap().nonce, 6);
+        assert!(ledger.lowest_handed_unresolved_above(6).is_none());
+
+        ledger.mark_released(6, "definitive_precheck_rejection");
+        assert_eq!(ledger.highest_handed_unresolved(), Some(5));
+
+        // A released nonce handed back out is a new attempt, not yet sent.
+        ledger.mark_released(5, "manual_release");
+        ledger.record_signed(5, B256::repeat_byte(3), None, None);
+        assert_eq!(ledger.highest_handed_unresolved(), None);
+    }
+
+    #[test]
+    fn an_externally_committed_nonce_counts_as_handed() {
+        let ledger = InflightNonceLedger::default();
+        ledger.record_signed(7, B256::repeat_byte(4), None, None);
+        ledger.mark_committed(7);
+        assert_eq!(ledger.highest_handed_unresolved(), Some(7));
+        ledger.mark_mined(7, B256::repeat_byte(4));
+        assert_eq!(ledger.highest_handed_unresolved(), None);
     }
 
     #[test]
