@@ -61,7 +61,7 @@ impl FastWallet {
             let Some(upper) = self.inflight_nonces.highest_handed_unresolved() else {
                 break;
             };
-            let Some(mut claim) = self.nonce_manager.reserve_gap_in(0..upper) else {
+            let Some(mut claim) = self.claim_gap_allocation(0..upper) else {
                 break;
             };
             let fees = match self.stranded_fill_fees(claim.nonce()).await {
@@ -107,7 +107,7 @@ impl FastWallet {
         let Some(end) = chain_next.checked_add(1) else {
             return Ok(None);
         };
-        let Some(mut claim) = self.nonce_manager.reserve_gap_in(chain_next..end) else {
+        let Some(mut claim) = self.claim_gap_allocation(chain_next..end) else {
             return Ok(None);
         };
         let Some(stranded) = self

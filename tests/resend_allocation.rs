@@ -65,10 +65,15 @@ async fn refusal(wallet: &FastWallet, tx: &Transaction) -> ResendRefusal {
 async fn stale_bytes_stay_refused(end: End) {
     let rpc = Rpc::start().await;
     let wallet = wallet(&rpc, vec![]);
+    // A rewind retires the records it declares dead, so the ledger refuses before the allocator.
+    let while_free = match end {
+        End::Rewind => ResendRefusal::Resolved,
+        End::Release | End::Drop | End::CancelPreheat => ResendRefusal::NotAllocated,
+    };
     let stale = stale_bytes(&wallet, end).await;
     assert_eq!(
         refusal(&wallet, &stale).await,
-        ResendRefusal::NotAllocated,
+        while_free,
         "the nonce is free"
     );
     let next = wallet.sign(request().value(U256::from(1u64))).unwrap();

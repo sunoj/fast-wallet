@@ -7,8 +7,8 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-mod retire;
 mod resend;
+mod retire;
 pub use resend::ResendRefusal;
 
 const MAX_TRACKED_NONCES: usize = 256;
