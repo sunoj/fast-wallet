@@ -1,6 +1,6 @@
 //! Re-send of a transaction's exact signed bytes, gated on the nonce allocator and the ledger.
 //! Exports ResendOutcome and FastWallet::resend_signed, plus the three hand-out helpers that start
-//! a nonce's allocation in the ledger. resend_signed never reserves, releases or resyncs a nonce.
+//! a nonce's allocation in the ledger. resend_signed never changes the state of the resent nonce.
 
 use super::FastWallet;
 use crate::error::WalletResult;
@@ -33,9 +33,11 @@ impl FastWallet {
     /// released, dropped or rewound nonce never carries its previous owner's bytes, before or
     /// after it is handed out again. Bytes signed at a nonce the wallet never handed out, as
     /// `sign_alternatives` does, are refused.
-    /// Unlike `send_signed`, no outcome changes the nonce state: recycling the nonce of a
-    /// rejected copy would hand out a nonce whose first copy may still be queued. An accepted
+    /// Unlike `send_signed`, no outcome changes the resent nonce's state: recycling the nonce of
+    /// a rejected copy would hand out a nonce whose first copy may still be queued. An accepted
     /// copy is recorded as a rebroadcast only if its record is still the one it was cleared on.
+    /// Like every send, the copy runs [`fill_nonce_gaps`](Self::fill_nonce_gaps) beside its
+    /// broadcast, so a released gap below a sent nonce is claimed and filled.
     pub async fn resend_signed(
         &self,
         tx: &Transaction,
