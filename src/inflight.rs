@@ -266,6 +266,14 @@ impl InflightNonceLedger {
             });
     }
 
+    /// Whether an unresolved attempt at `nonce` already went to an RPC.
+    pub(crate) fn nonce_handed_unresolved(&self, nonce: u64) -> bool {
+        self.records
+            .lock()
+            .get(&nonce)
+            .is_some_and(InflightNonceRecord::is_handed_unresolved)
+    }
+
     /// Highest unresolved nonce whose bytes went to an RPC.
     pub(crate) fn highest_handed_unresolved(&self) -> Option<u64> {
         self.records
