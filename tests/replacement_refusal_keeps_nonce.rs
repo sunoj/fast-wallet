@@ -1,5 +1,5 @@
-//! A definitively refused replacement keeps a nonce whose earlier bytes went to an RPC.
-//! Covers `send_signed` and `send_signed_detailed` through loopback JSON-RPC broadcasts.
+//! A definitively refused `send_replacement` keeps a nonce another transaction owns.
+//! Uses loopback JSON-RPC broadcasts; a `send_signed` first broadcast is covered elsewhere.
 
 #[allow(dead_code)]
 #[path = "support/presigned_rpc.rs"]
@@ -10,7 +10,8 @@ use fast_wallet::FastWalletBuilder;
 use rpc::{request, send, Reply, Rpc, KEY};
 use std::sync::Arc;
 
-async fn refused_replacement(detailed: bool) {
+#[tokio::test]
+async fn a_refused_replacement_keeps_the_nonce() {
     let mut first = Rpc::start().await;
     let mut second = Rpc::start().await;
     let wallet = Arc::new(
@@ -23,7 +24,7 @@ async fn refused_replacement(detailed: bool) {
 
     let original = wallet.sign(request()).unwrap();
     assert_eq!(original.nonce(), 0);
-    let sending = send(&wallet, &original, detailed);
+    let sending = send(&wallet, &original, false);
     assert!(first.next_send().await.send(Reply::Accept).is_ok());
     assert!(second.next_send().await.send(Reply::Accept).is_ok());
     sending.await.unwrap().unwrap();
@@ -37,7 +38,10 @@ async fn refused_replacement(detailed: bool) {
             0,
         )
         .unwrap();
-    let sending = send(&wallet, &replacement, detailed);
+    let sending = tokio::spawn({
+        let wallet = wallet.clone();
+        async move { wallet.send_replacement(&replacement).await }
+    });
     assert!(first.next_send().await.send(Reply::Revert).is_ok());
     assert!(second.next_send().await.send(Reply::Revert).is_ok());
     let error = sending.await.unwrap().unwrap_err();
@@ -46,14 +50,4 @@ async fn refused_replacement(detailed: bool) {
     // The original may still mine, so nonce 0 stays allocated and unresolved.
     assert_eq!(wallet.inflight_count(), 1);
     assert_eq!(wallet.sign(request()).unwrap().nonce(), 1);
-}
-
-#[tokio::test]
-async fn signed_replacement_refusal_keeps_the_nonce() {
-    refused_replacement(false).await;
-}
-
-#[tokio::test]
-async fn detailed_replacement_refusal_keeps_the_nonce() {
-    refused_replacement(true).await;
 }

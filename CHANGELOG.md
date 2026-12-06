@@ -25,16 +25,14 @@ Started at 0.2.1; earlier releases are recorded only in git tags and commit mess
   allocation. `NonceTracker::is_allocated` and `SingleAddressNonceManager::is_allocated`
   report whether a nonce is handed out.
   Previously released only on the `keep/native-resend-0.2.14` branch.
-
-### Fixed
-
-- `send_signed` and `send_signed_detailed` no longer recycle a nonce on a definitive
-  rejection when an earlier, unresolved attempt at that nonce already went to an RPC. The
-  rejection covers the new bytes only, and the earlier ones may still mine. Before, a
-  replacement signed with `sign_with_nonce` at the nonce of an in-flight transaction, and
-  refused by every endpoint (for example with `execution reverted`, definitive since
-  0.2.15), released that nonce, and the next hand-out or gap fill reused it. The nonce now
-  stays allocated and unresolved. A first broadcast still recycles as before.
+- `FastWallet::send_replacement(tx)` broadcasts a transaction signed at a nonce the wallet
+  did not allocate for it, such as a replacement from `sign_with_nonce` at the account's next
+  nonce. It records the bytes, fills gaps beside the broadcast, marks an accepted send and
+  resyncs on a nonce-too-low or nonce-too-high error, like `send_signed`. No error recycles
+  or releases the nonce, a definitive rejection included, because another transaction at the
+  nonce may still mine. `send_signed` keeps recycling a definitively rejected first
+  broadcast; a replacement sent through it, refused with `execution reverted` (definitive
+  since 0.2.15), released a nonce the in-flight original still owned.
 
 ## [0.3.2] - 2026-12-05
 

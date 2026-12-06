@@ -24,6 +24,7 @@ use tokio::sync::Semaphore;
 use tracing::info;
 
 mod gap_fill;
+mod replacement;
 mod resend;
 pub use resend::ResendOutcome;
 
@@ -1696,23 +1697,6 @@ impl FastWallet {
         }
     }
 
-    /// Recycle a definitively rejected send's nonce unless an earlier attempt at
-    /// it went to an RPC. Those earlier bytes may still mine, so the nonce stays
-    /// allocated and unresolved for chain reconciliation and stall recovery.
-    async fn release_rejected_send(&self, nonce: u64, earlier_attempt_handed: bool) {
-        if earlier_attempt_handed {
-            tracing::warn!(
-                nonce,
-                "definitive rejection of a replacement; the earlier attempt may still mine, nonce kept"
-            );
-            return;
-        }
-        self.nonce_manager.release(nonce);
-        self.inflight_nonces
-            .mark_released(nonce, "definitive_precheck_rejection");
-        self.fill_gaps_beside_send().await;
-    }
-
     async fn handle_preheat_broadcast_error(
         &self,
         ctx: &PreheatedContext,
@@ -1739,10 +1723,10 @@ impl FastWallet {
     /// As with the preheated path, a concurrent nonce sync can make this release
     /// stale: the tracker reuses the gap and nonce-too-low recovery resyncs.
     /// This is narrower than the release-on-every-error policy in 0.2.6 and earlier.
-    /// The release covers only a nonce with no earlier attempt handed to an RPC. A
-    /// definitively rejected replacement, such as bytes from `sign_with_nonce` at a
-    /// nonce whose original is in flight, keeps the nonce: the rejection covers the
-    /// new bytes only, and the original may still mine.
+    /// Recycling assumes this is the nonce's first broadcast: a definitively rejected
+    /// replacement at a nonce whose original was accepted would recycle a live nonce,
+    /// so send a replacement through [`send_replacement`](Self::send_replacement), and a
+    /// head-of-line cancel through `replace_stalled_nonce`, not this method.
     ///
     /// Beside the broadcast, and again after a definitive rejection, every send
     /// method fills a released gap below a sent nonce with a self-transfer (see
@@ -1751,7 +1735,6 @@ impl FastWallet {
     /// timeout, so a definitively rejected send can return up to two such bounds
     /// after its own broadcast ends. A fill's outcome never changes the send's result.
     pub async fn send_signed(&self, tx: &Transaction) -> WalletResult<B256> {
-        let earlier_attempt_handed = self.inflight_nonces.nonce_handed_unresolved(tx.nonce());
         self.record_broadcast_candidate(tx);
         let result = self.broadcast_signed_hash(tx).await;
 
@@ -1761,8 +1744,10 @@ impl FastWallet {
                     .mark_broadcast_accepted(tx.nonce(), *tx_hash);
             }
             Err(e) if is_definitive_precheck_rejection(e) => {
-                self.release_rejected_send(tx.nonce(), earlier_attempt_handed)
-                    .await;
+                self.nonce_manager.release(tx.nonce());
+                self.inflight_nonces
+                    .mark_released(tx.nonce(), "definitive_precheck_rejection");
+                self.fill_gaps_beside_send().await;
             }
             Err(e) => {
                 // Nonce-drift recovery. Both "too low" (we replayed an already-mined
@@ -1791,7 +1776,6 @@ impl FastWallet {
         tx: &Transaction,
         sign_ms: f64,
     ) -> WalletResult<SendResult> {
-        let earlier_attempt_handed = self.inflight_nonces.nonce_handed_unresolved(tx.nonce());
         self.record_broadcast_candidate(tx);
         let result = self.broadcast_signed_result(tx, sign_ms).await;
 
@@ -1801,8 +1785,10 @@ impl FastWallet {
                     .mark_broadcast_accepted(tx.nonce(), tx.hash());
             }
             Err(e) if is_definitive_precheck_rejection(e) => {
-                self.release_rejected_send(tx.nonce(), earlier_attempt_handed)
-                    .await;
+                self.nonce_manager.release(tx.nonce());
+                self.inflight_nonces
+                    .mark_released(tx.nonce(), "definitive_precheck_rejection");
+                self.fill_gaps_beside_send().await;
             }
             Err(e) => {
                 self.recover_nonce_error(e).await;

@@ -1,5 +1,5 @@
 //! Revert refusals through loopback JSON-RPC broadcasts using shared RPC support.
-//! Covers batch and preheated nonce reuse, plus retention on a mixed timeout.
+//! Covers batch, preheated and deferred-presign nonce reuse, plus retention on a mixed timeout.
 
 #[allow(dead_code)]
 #[path = "support/presigned_rpc.rs"]
@@ -85,4 +85,34 @@ async fn preheated_revert_refusal_recycles() {
 #[tokio::test]
 async fn revert_refusal_and_timeout_retains() {
     refused_send(false, true).await;
+}
+
+/// Sign now, broadcast later: the context is marked broadcasting and dropped
+/// before the first send, which is refused by every endpoint.
+#[tokio::test]
+async fn deferred_presign_revert_refusal_recycles() {
+    let mut first = Rpc::start().await;
+    let mut second = Rpc::start().await;
+    let wallet = Arc::new(
+        FastWalletBuilder::new(KEY, &first.url)
+            .chain_id(1)
+            .broadcast_rpcs_exclusive(vec![first.url.clone(), second.url.clone()])
+            .build_with_nonce(0)
+            .unwrap(),
+    );
+    let ctx = wallet.preheat(false).await.unwrap();
+    let tx = wallet.sign_with_preheat(&ctx, request()).unwrap();
+    wallet.mark_preheat_broadcasting(&ctx).unwrap();
+    drop(ctx);
+    assert_eq!(tx.nonce(), 0);
+    let sending = send(&wallet, &tx, true);
+    assert!(first.next_send().await.send(Reply::Revert).is_ok());
+    assert!(second.next_send().await.send(Reply::Revert).is_ok());
+    assert!(sending
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_definitive_rejection());
+    assert_eq!(wallet.inflight_count(), 0);
+    assert_eq!(wallet.sign(request()).unwrap().nonce(), 0);
 }
