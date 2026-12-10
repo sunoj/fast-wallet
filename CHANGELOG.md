@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Started at 0.2.1; earlier releases are recorded only in git tags and commit messages.
 
+## [0.3.4] - 2026-12-10
+
+### Fixed
+
+- The self-transfers the wallet signs on its own carried a fixed 21,000 gas limit: the
+  cancel `replace_stalled_nonce` sends at a stranded head, the fill it sends at a released
+  gap at the head, and each fill of `fill_nonce_gaps`. On chains that charge L1 data as L2
+  gas (Arbitrum and other Nitro chains) a 0-value transfer needs more than 21,000 gas
+  whenever that component is non-zero, and every endpoint refused these transactions with
+  `intrinsic gas too low`. Their gas limit is now `eth_estimateGas` for the self-transfer
+  on the primary RPC, padded by 25% and kept within 21,000 and 500,000. The read is bounded
+  at 3 seconds; when it fails or times out the limit is 21,000, as before.
+  `replace_stalled_nonce` runs it beside its fee reads. `fill_nonce_gaps` runs it after the
+  fill's fees, at most once per call and only after it has claimed a gap, so a call without
+  a gap still makes no RPC request. The fill that runs beside a send shares
+  `broadcast_send_timeout` between the estimate and its broadcast, so a slow estimate leaves
+  less time for that broadcast.
+
 ## [0.3.3] - 2026-12-05
 
 ### Added
