@@ -24,6 +24,14 @@ pub enum Reply {
     Accept,
 }
 
+/// How `eth_estimateGas` answers; without one it answers `0x1` like any other read.
+#[derive(Clone, Copy)]
+pub enum Estimate {
+    Gas(u64),
+    Error,
+    Hang,
+}
+
 /// One `eth_sendRawTransaction`: its raw transaction and the reply the test gives.
 pub struct Sent {
     pub raw: String,
@@ -38,12 +46,21 @@ pub struct Rpc {
 
 impl Rpc {
     pub async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    /// An RPC whose `eth_estimateGas` answers `estimate`.
+    pub async fn start_with_estimate(estimate: Estimate) -> Self {
+        Self::start_with(Some(estimate)).await
+    }
+
+    async fn start_with(estimate: Option<Estimate>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (sender, calls) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, sender.clone()));
+                tokio::spawn(serve(stream, sender.clone(), estimate));
             }
         });
         Self { url, calls, task }
@@ -54,7 +71,11 @@ impl Rpc {
     }
 
     pub async fn next_sent(&mut self) -> Sent {
-        tokio::time::timeout(Duration::from_secs(3), self.calls.recv())
+        self.next_sent_within(Duration::from_secs(3)).await
+    }
+
+    pub async fn next_sent_within(&mut self, deadline: Duration) -> Sent {
+        tokio::time::timeout(deadline, self.calls.recv())
             .await
             .expect("RPC send deadline")
             .expect("RPC send")
@@ -76,7 +97,7 @@ impl Drop for Rpc {
     }
 }
 
-async fn serve(stream: TcpStream, sends: mpsc::UnboundedSender<Sent>) {
+async fn serve(stream: TcpStream, sends: mpsc::UnboundedSender<Sent>, estimate: Option<Estimate>) {
     let mut stream = BufReader::new(stream);
     let Some(request) = read_request(&mut stream).await else {
         return;
@@ -108,6 +129,14 @@ async fn serve(stream: TcpStream, sends: mpsc::UnboundedSender<Sent>) {
         "eth_getTransactionCount" => serde_json::json!({"jsonrpc":"2.0", "id":id,
             "result":format!("0x{:x}", NONCE)}),
         "eth_getTransactionByHash" => serde_json::json!({"jsonrpc":"2.0", "id":id, "result":null}),
+        "eth_estimateGas" if estimate.is_some() => match estimate {
+            Some(Estimate::Gas(gas)) => {
+                serde_json::json!({"jsonrpc":"2.0", "id":id, "result":format!("0x{gas:x}")})
+            }
+            Some(Estimate::Hang) => return std::future::pending().await,
+            _ => serde_json::json!({"jsonrpc":"2.0", "id":id,
+                "error":{"code":-32000, "message":"estimate unavailable"}}),
+        },
         _ => serde_json::json!({"jsonrpc":"2.0", "id":id, "result":"0x1"}),
     }
     .to_string();

@@ -32,7 +32,8 @@ pub async fn released_below_sent(rpc: &mut Rpc) -> Arc<FastWallet> {
     wallet
 }
 
-/// `raw` is a 0-value 21k-gas self-transfer at `nonce`.
+/// `raw` is a 0-value self-transfer at `nonce` with the 21,000 gas floor (the
+/// loopback RPC answers `eth_estimateGas` with `0x1` unless told otherwise).
 pub fn assert_fill(wallet: &FastWallet, raw: &str, nonce: u64) -> Decoded1559 {
     let fill = decode_1559(raw);
     assert_eq!(fill.nonce, nonce, "{fill:?}");

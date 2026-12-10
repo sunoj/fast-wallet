@@ -7,10 +7,28 @@ use crate::error::WalletResult;
 use crate::nonce::ReservedNonce;
 use crate::transaction::{TransactionRequest, RBF_MIN_BUMP_BPS};
 use alloy::primitives::{B256, U256};
+use std::time::Duration;
 
 /// Gaps filled per call. One is the usual case: a release raced one send.
 const MAX_FILLS_PER_CALL: usize = 4;
+/// Intrinsic gas of a 0-value transfer; the floor of a self-transfer's gas limit.
 const SELF_TRANSFER_GAS: u64 = 21_000;
+/// Ceiling of a self-transfer's gas limit; a larger estimate is clamped to it.
+const SELF_TRANSFER_GAS_CAP: u64 = 500_000;
+/// Bound on the self-transfer `eth_estimateGas` read.
+const SELF_TRANSFER_ESTIMATE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Gas limit of a self-transfer from an `eth_estimateGas` answer: 25% above it,
+/// rounded up, within `[21_000, 500_000]`. On chains that meter L1 data in L2 gas
+/// (Arbitrum and Orbit chains) the estimate includes that component, which moves
+/// between blocks; a limit of exactly 21,000 is refused with `intrinsic gas too low`
+/// whenever the component is above zero.
+pub(super) fn padded_self_transfer_gas(estimate: u64) -> u64 {
+    estimate
+        .saturating_mul(5)
+        .div_ceil(4)
+        .clamp(SELF_TRANSFER_GAS, SELF_TRANSFER_GAS_CAP)
+}
 
 /// EIP-1559 fees of a gap fill.
 #[derive(Clone, Copy, Debug)]
@@ -32,7 +50,9 @@ pub(super) fn gap_stalled(
 
 impl FastWallet {
     /// Fill each released nonce gap that sits below a nonce already handed to an
-    /// RPC, with a 0-value 21k-gas EIP-1559 self-transfer at the gap.
+    /// RPC, with a 0-value EIP-1559 self-transfer at the gap. Its gas limit comes
+    /// from [`self_transfer_gas_limit`](Self::self_transfer_gas_limit), read once per
+    /// call and only when a gap is claimed.
     ///
     /// A released nonce (`release_nonce`, `release_preheat`, `cancel_preheat`, a
     /// dropped held reservation, a definitive broadcast rejection) becomes a gap
@@ -54,6 +74,7 @@ impl FastWallet {
     /// The first error is returned; fills accepted before it stay in flight.
     pub async fn fill_nonce_gaps(&self) -> WalletResult<Vec<B256>> {
         let mut filled = Vec::new();
+        let mut gas_limit = None;
         for _ in 0..MAX_FILLS_PER_CALL {
             if self.nonce_manager.gap_count() == 0 {
                 break;
@@ -75,7 +96,11 @@ impl FastWallet {
                     return Err(error);
                 }
             };
-            filled.push(self.broadcast_gap_fill(claim, fees).await?);
+            let gas = match gas_limit {
+                Some(gas) => gas,
+                None => *gas_limit.insert(self.self_transfer_gas_limit().await),
+            };
+            filled.push(self.broadcast_gap_fill(claim, fees, gas).await?);
         }
         Ok(filled)
     }
@@ -117,14 +142,17 @@ impl FastWallet {
             claim.release();
             return Ok(Some(ReplaceOutcome::NoCandidate));
         };
-        let (network_tip, network_gas) =
-            match tokio::try_join!(self.get_priority_fee(), self.get_gas_price()) {
-                Ok(fees) => fees,
-                Err(error) => {
-                    claim.release();
-                    return Err(error);
-                }
-            };
+        let (fees, gas_limit) = tokio::join!(
+            async { tokio::try_join!(self.get_priority_fee(), self.get_gas_price()) },
+            self.self_transfer_gas_limit(),
+        );
+        let (network_tip, network_gas) = match fees {
+            Ok(fees) => fees,
+            Err(error) => {
+                claim.release();
+                return Err(error);
+            }
+        };
         let (tip, max_fee) = compute_cancel_fees(
             network_tip,
             network_gas,
@@ -133,7 +161,7 @@ impl FastWallet {
             tip_bump_bps.max(RBF_MIN_BUMP_BPS),
         );
         let tx_hash = self
-            .broadcast_gap_fill(claim, FillFees { tip, max_fee })
+            .broadcast_gap_fill(claim, FillFees { tip, max_fee }, gas_limit)
             .await?;
         *self.last_stall_replace.lock() = Some((chain_next, self.inflight_nonces.ledger_now()));
         Ok(Some(ReplaceOutcome::Cancelled {
@@ -156,17 +184,39 @@ impl FastWallet {
         Ok(Some(FillFees { tip, max_fee }))
     }
 
+    /// Gas limit of a 0-value self-transfer from this wallet:
+    /// [`padded_self_transfer_gas`] of `eth_estimateGas` on the primary RPC, or
+    /// 21,000 when the estimate fails or takes longer than 3 seconds.
+    pub(super) async fn self_transfer_gas_limit(&self) -> u64 {
+        let address = self.address();
+        let estimate = self
+            .rpc_client
+            .estimate_gas(address, Some(address), Some(U256::ZERO), None);
+        match tokio::time::timeout(SELF_TRANSFER_ESTIMATE_TIMEOUT, estimate).await {
+            Ok(Ok(estimate)) => padded_self_transfer_gas(estimate),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "self-transfer gas estimate failed; using 21000");
+                SELF_TRANSFER_GAS
+            }
+            Err(_) => {
+                tracing::warn!("self-transfer gas estimate timed out; using 21000");
+                SELF_TRANSFER_GAS
+            }
+        }
+    }
+
     /// Sign and broadcast the self-transfer at a claimed gap.
     async fn broadcast_gap_fill(
         &self,
         mut claim: ReservedNonce,
         fees: FillFees,
+        gas_limit: u64,
     ) -> WalletResult<B256> {
         let nonce = claim.nonce();
         let mut request = TransactionRequest::new()
             .to(self.address())
             .value(U256::ZERO)
-            .gas_limit(SELF_TRANSFER_GAS)
+            .gas_limit(gas_limit)
             .max_priority_fee_per_gas(fees.tip)
             .max_fee_per_gas(fees.max_fee);
         request.nonce = nonce;
@@ -197,7 +247,7 @@ impl FastWallet {
             Ok(_) => {
                 claim.commit();
                 self.inflight_nonces.mark_broadcast_accepted(nonce, tx_hash);
-                tracing::warn!(nonce, %tx_hash, tip_wei = %fees.tip,
+                tracing::warn!(nonce, %tx_hash, tip_wei = %fees.tip, gas_limit,
                     "filled a released nonce gap below a sent nonce with a self-transfer");
                 Ok(tx_hash)
             }
@@ -216,7 +266,18 @@ impl FastWallet {
 
 #[cfg(test)]
 mod tests {
-    use super::gap_stalled;
+    use super::{gap_stalled, padded_self_transfer_gas};
+
+    #[test]
+    fn a_self_transfer_limit_pads_the_estimate_within_its_floor_and_cap() {
+        assert_eq!(padded_self_transfer_gas(0), 21_000, "floor");
+        assert_eq!(padded_self_transfer_gas(1), 21_000, "floor");
+        assert_eq!(padded_self_transfer_gas(21_000), 26_250);
+        assert_eq!(padded_self_transfer_gas(21_259), 26_574, "rounded up");
+        assert_eq!(padded_self_transfer_gas(34_213), 42_767, "rounded up");
+        assert_eq!(padded_self_transfer_gas(400_000), 500_000, "cap");
+        assert_eq!(padded_self_transfer_gas(u64::MAX), 500_000, "no overflow");
+    }
 
     #[test]
     fn a_gap_at_the_chain_head_stalls_only_a_sent_nonce_above_it() {

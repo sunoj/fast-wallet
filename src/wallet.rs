@@ -1939,7 +1939,8 @@ impl FastWallet {
     /// rewind intentionally refuses. v0.1.40 ships the **cancel** form: a 0-value
     /// self-transfer at `chain_next` with a high tip; the original stranded tx (if
     /// any) and the cancel share the nonce, so at most one mines and the queue
-    /// advances regardless.
+    /// advances regardless. Its gas limit is `eth_estimateGas` padded by 25%, within
+    /// `[21_000, 500_000]`, or 21,000 when the estimate fails or takes over 3 seconds.
     ///
     /// When `chain_next` is a released local gap, the cancel claims the gap first,
     /// so no reservation can hand it out, and is sent only when a nonce above it
@@ -2032,10 +2033,16 @@ impl FastWallet {
             return Ok(ReplaceOutcome::NotStalled);
         }
 
-        // Network fees fetched BEFORE the final guard so there is no `.await` between
-        // the guard and signing (closes the check→sign race window).
-        let network_tip = self.get_priority_fee().await?;
-        let network_gas = self.get_gas_price().await?;
+        // Network fees and the self-transfer gas limit are read BEFORE the final
+        // guard so there is no `.await` between the guard and signing (closes the
+        // check→sign race window). The gas read never fails; it falls back to 21,000.
+        let (fees, gas_limit) = tokio::join!(
+            async {
+                Ok::<_, WalletError>((self.get_priority_fee().await?, self.get_gas_price().await?))
+            },
+            self.self_transfer_gas_limit(),
+        );
+        let (network_tip, network_gas) = fees?;
 
         // Final guard (no await until broadcast). The local high-water must be
         // STRICTLY above the head: automatic `sign()` issues `nonce_manager.peek()`
@@ -2064,7 +2071,7 @@ impl FastWallet {
         let mut request = TransactionRequest::new()
             .to(self.address())
             .value(U256::ZERO)
-            .gas_limit(21_000)
+            .gas_limit(gas_limit)
             .max_priority_fee_per_gas(tip)
             .max_fee_per_gas(max_fee);
         request.nonce = chain_next;
@@ -2092,6 +2099,7 @@ impl FastWallet {
                     nonce = chain_next,
                     %tx_hash,
                     tip_wei = %tip,
+                    gas_limit,
                     "replace_stalled_nonce: broadcast cancel self-transfer to unblock head-of-line queue"
                 );
                 Ok(ReplaceOutcome::Cancelled {
