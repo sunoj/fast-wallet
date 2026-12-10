@@ -159,8 +159,8 @@ async fn jsonrpc_error_does_not_suppress_next_warmup() {
     );
 }
 
-/// Round-2 re-audit residual: a body carrying neither `result` nor `error`
-/// is still an endpoint that is not serving, so it must not earn a window.
+/// A body carrying neither `result` nor `error` is still an endpoint that is
+/// not serving, so it must not earn a window.
 #[tokio::test]
 async fn empty_response_does_not_suppress_next_warmup() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
