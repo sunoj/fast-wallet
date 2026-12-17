@@ -24,6 +24,7 @@ use tokio::sync::Semaphore;
 use tracing::info;
 
 mod gap_fill;
+mod gap_fill_worker;
 mod replacement;
 mod resend;
 pub use resend::ResendOutcome;
@@ -546,6 +547,8 @@ pub struct FastWallet {
     inflight_nonces: InflightNonceLedger,
     /// Last `(nonce, at)` replaced by `replace_stalled_nonce`, for idempotency.
     last_stall_replace: Mutex<Option<(u64, Instant)>>,
+    /// The off-send-path gap fill, when [`start_background_gap_fill`](Self::start_background_gap_fill) runs it.
+    gap_fill_worker: gap_fill_worker::GapFillWorker,
 }
 
 impl FastWallet {
@@ -577,6 +580,7 @@ impl FastWallet {
             gas_serializer: GasFetchSerializer::new(),
             inflight_nonces: InflightNonceLedger::default(),
             last_stall_replace: Mutex::new(None),
+            gap_fill_worker: Default::default(),
             config,
         })
     }
@@ -633,6 +637,7 @@ impl FastWallet {
             gas_serializer: GasFetchSerializer::new(),
             inflight_nonces: InflightNonceLedger::default(),
             last_stall_replace: Mutex::new(None),
+            gap_fill_worker: Default::default(),
             config,
         })
     }
@@ -996,10 +1001,11 @@ impl FastWallet {
     /// Cancel a preheated context (return the nonce)
     ///
     /// Call this if you preheated but decided not to send the transaction. As
-    /// with [`release_nonce`](Self::release_nonce), call
-    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) afterwards.
+    /// with [`release_nonce`](Self::release_nonce), the gap fill worker fills a gap
+    /// this leaves; without it, call [`fill_nonce_gaps`](Self::fill_nonce_gaps) afterwards.
     pub fn cancel_preheat(&self, ctx: PreheatedContext) {
         ctx.release_reservation();
+        self.gap_fill_worker.wake();
     }
 
     /// Mark a preheated context as entering broadcast (Held -> Broadcasting)
@@ -1027,13 +1033,14 @@ impl FastWallet {
     }
 
     /// Release a preheated context before broadcasting its signed transaction.
-    /// As with [`release_nonce`](Self::release_nonce), call
-    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) afterwards.
+    /// As with [`release_nonce`](Self::release_nonce), the gap fill worker fills a gap
+    /// this leaves; without it, call [`fill_nonce_gaps`](Self::fill_nonce_gaps) afterwards.
     pub fn release_preheat(&self, ctx: &PreheatedContext) {
         let nonce = ctx.reserved_nonce();
         if ctx.release_reservation() {
             let nonce = nonce.expect("released preheat reservation has a nonce");
             self.inflight_nonces.mark_released(nonce, "preheat_release");
+            self.gap_fill_worker.wake();
         }
     }
 
@@ -1454,12 +1461,15 @@ impl FastWallet {
     /// Release a reserved nonce number back to the recycling pool.
     ///
     /// Call this if you reserved a nonce but decided not to use it. A released
-    /// nonce below one already sent blocks that send in the node's queue; call
-    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) after the release to fill it.
+    /// nonce below one already sent blocks that send in the node's queue. The
+    /// [`start_background_gap_fill`](Self::start_background_gap_fill) worker, when it
+    /// runs, fills that gap; otherwise call [`fill_nonce_gaps`](Self::fill_nonce_gaps)
+    /// after the release.
     #[inline]
     pub fn release_nonce(&self, nonce: u64) {
         self.nonce_manager.release(nonce);
         self.inflight_nonces.mark_released(nonce, "manual_release");
+        self.gap_fill_worker.wake();
     }
 
     // ==================== Transaction Signing ====================
@@ -1731,9 +1741,11 @@ impl FastWallet {
     /// Beside the broadcast, and again after a definitive rejection, every send
     /// method fills a released gap below a sent nonce with a self-transfer (see
     /// [`fill_nonce_gaps`](Self::fill_nonce_gaps)); without such a gap this costs
-    /// no RPC request. Each of the two fills is bounded by the broadcast send
-    /// timeout, so a definitively rejected send can return up to two such bounds
-    /// after its own broadcast ends. A fill's outcome never changes the send's result.
+    /// no RPC request. While the [`start_background_gap_fill`](Self::start_background_gap_fill)
+    /// worker runs, the send wakes it and returns when its own broadcast ends. Without
+    /// it, the send runs each fill itself, bounded by the broadcast send timeout, so a
+    /// definitively rejected send can return up to two such bounds after its own
+    /// broadcast ends. A fill's outcome never changes the send's result.
     pub async fn send_signed(&self, tx: &Transaction) -> WalletResult<B256> {
         self.record_broadcast_candidate(tx);
         let result = self.broadcast_signed_hash(tx).await;

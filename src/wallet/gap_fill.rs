@@ -59,7 +59,9 @@ impl FastWallet {
     /// that only the next reservation reuses. A nonce above it that is already in
     /// a pool is not included before the gap is used. Call this after such a
     /// release; the wallet's own send methods call it beside every broadcast and
-    /// after a definitive rejection.
+    /// after a definitive rejection. The
+    /// [`start_background_gap_fill`](Self::start_background_gap_fill) worker runs it
+    /// off the send path, and after the releases above other than a dropped reservation.
     ///
     /// A fill bids the fees of the lowest sent nonce above its gap, so it is not
     /// the slower transaction in the queue; for a legacy transaction above it,
@@ -105,9 +107,18 @@ impl FastWallet {
         Ok(filled)
     }
 
-    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) beside a send, bounded by the
-    /// broadcast send timeout. Its errors are logged and never reach the send.
+    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) for a send: a wake of the background
+    /// worker when one runs, else [`fill_gaps_bounded`](Self::fill_gaps_bounded) here.
     pub(super) async fn fill_gaps_beside_send(&self) {
+        if self.nonce_manager.gap_count() == 0 || self.gap_fill_worker.wake() {
+            return;
+        }
+        self.fill_gaps_bounded().await;
+    }
+
+    /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) bounded by the broadcast send timeout.
+    /// Its errors are logged and never reach a send.
+    pub(super) async fn fill_gaps_bounded(&self) {
         if self.nonce_manager.gap_count() == 0 {
             return;
         }
