@@ -180,3 +180,29 @@ async fn the_worker_ends_when_its_wallet_is_dropped() {
         .expect("worker outlived its wallet")
         .unwrap();
 }
+
+#[tokio::test]
+async fn the_worker_fills_a_release_burst_beyond_one_pass() {
+    let mut rpc = Rpc::start().await;
+    let wallet = wallet(&rpc, vec![]);
+    let _worker = wallet.start_background_gap_fill().unwrap();
+    let held: Vec<_> = (0..9).map(|_| wallet.sign(request()).unwrap()).collect();
+    let above = wallet.sign(stranded_request()).unwrap();
+    assert_eq!(above.nonce(), NONCE + 9);
+    let sending = send(&wallet, &above, false);
+    assert!(rpc.next_send().await.send(Reply::Accept).is_ok());
+    sending.await.unwrap().unwrap();
+
+    // Nine wakes in a row collapse into one or two; one pass fills at most four gaps.
+    for tx in &held {
+        wallet.release_nonce(tx.nonce());
+    }
+    for nonce in NONCE..NONCE + 9 {
+        let fill = rpc.next_sent().await;
+        assert_eq!(decode_1559(&fill.raw).nonce, nonce);
+        assert!(fill.reply.send(Reply::Accept).is_ok());
+    }
+    rpc.assert_no_send().await;
+    let health = wallet.nonce_health_check().await.unwrap();
+    assert_eq!(health.gap_count, 0, "{health:?}");
+}

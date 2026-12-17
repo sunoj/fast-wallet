@@ -373,7 +373,7 @@ impl ReservedNonce {
     /// The released nonce becomes a reusable gap. A HIGHER nonce already live in
     /// a pool stays queued behind the gap until the gap is used: by the next
     /// reservation, by `FastWallet::fill_nonce_gaps` (which the wallet's send
-    /// methods run after a definitive rejection), or by
+    /// methods, or its background gap fill worker, run after a definitive rejection), or by
     /// `FastWallet::replace_stalled_nonce` when the gap is the chain's next nonce.
     pub fn release_rejected_broadcast(&mut self) -> bool {
         if self.state != ReservedNonceState::Broadcasting {

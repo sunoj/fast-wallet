@@ -11,7 +11,7 @@ impl FastWallet {
     /// replacement from [`sign_with_nonce`](Self::sign_with_nonce) at the account's next nonce.
     ///
     /// Like [`send_signed`](Self::send_signed), it records the bytes in the in-flight ledger,
-    /// runs [`fill_nonce_gaps`](Self::fill_nonce_gaps) beside the broadcast, marks an accepted
+    /// fills released gaps beside the broadcast (see [`send_signed`](Self::send_signed)), marks an accepted
     /// send, and resyncs the tracker on a nonce-too-low or nonce-too-high error. Unlike it, no
     /// error recycles the nonce or marks it released, a definitive rejection included: the
     /// rejection covers these bytes only, and another transaction at the nonce may still mine.

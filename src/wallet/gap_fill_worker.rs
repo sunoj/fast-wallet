@@ -52,12 +52,18 @@ impl FastWallet {
     ///   and [`cancel_preheat`](Self::cancel_preheat) wake it, so a gap they leave below a
     ///   sent nonce is filled without a further call.
     ///
-    /// Each pass is bounded by the broadcast send timeout, like the fill beside a send, and a
-    /// wake that arrives during a pass runs one more pass. Without a worker, or once it stops,
-    /// each send fills beside its broadcast and returns after that fill.
+    /// Each pass is bounded by the broadcast send timeout, like the fill beside a send. A pass
+    /// that fills its per-call maximum is followed at once by another, and wakes that arrive
+    /// during a pass run one more pass. A fill that is refused or times out leaves its gap to
+    /// the next wake, the next reservation, or
+    /// [`replace_stalled_nonce`](Self::replace_stalled_nonce); the worker never retries on its own.
+    /// Without a worker, or once it stops, each send fills beside its broadcast and returns
+    /// after that fill.
     ///
     /// Returns `None` when a worker already runs. The task holds the wallet weakly and ends
-    /// when the wallet is dropped; abort the handle to stop it sooner.
+    /// when the wallet is dropped; abort the handle to stop it sooner. A wake the worker took
+    /// just before an abort is lost: its gap waits for the next send or release, which fill in
+    /// place once the worker has stopped.
     pub fn start_background_gap_fill(self: &Arc<Self>) -> Option<JoinHandle<()>> {
         let worker = &self.gap_fill_worker;
         if worker.running.swap(true, Ordering::AcqRel) {
@@ -73,7 +79,7 @@ impl FastWallet {
                 let Some(wallet) = wallet.upgrade() else {
                     return;
                 };
-                wallet.fill_gaps_bounded().await;
+                while wallet.fill_gaps_bounded().await {}
             }
         }))
     }

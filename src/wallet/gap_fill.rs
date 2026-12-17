@@ -117,18 +117,23 @@ impl FastWallet {
     }
 
     /// [`fill_nonce_gaps`](Self::fill_nonce_gaps) bounded by the broadcast send timeout.
-    /// Its errors are logged and never reach a send.
-    pub(super) async fn fill_gaps_bounded(&self) {
+    /// Its errors are logged and never reach a send. True when the call filled its
+    /// per-call maximum, so more gaps may be waiting.
+    pub(super) async fn fill_gaps_bounded(&self) -> bool {
         if self.nonce_manager.gap_count() == 0 {
-            return;
+            return false;
         }
         let bound = self.config.broadcast_send_timeout;
         match tokio::time::timeout(bound, self.fill_nonce_gaps()).await {
-            Ok(Ok(_)) => {}
+            Ok(Ok(filled)) => filled.len() == MAX_FILLS_PER_CALL,
             Ok(Err(error)) => {
                 tracing::warn!(%error, "nonce gap fill failed; the gap waits for the next reservation");
+                false
             }
-            Err(_) => tracing::warn!("nonce gap fill timed out; the fill is left to chain sync"),
+            Err(_) => {
+                tracing::warn!("nonce gap fill timed out; the fill is left to chain sync");
+                false
+            }
         }
     }
 

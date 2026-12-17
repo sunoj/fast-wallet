@@ -36,8 +36,8 @@ impl FastWallet {
     /// Unlike `send_signed`, no outcome changes the resent nonce's state: recycling the nonce of
     /// a rejected copy would hand out a nonce whose first copy may still be queued. An accepted
     /// copy is recorded as a rebroadcast only if its record is still the one it was cleared on.
-    /// Like every send, the copy runs [`fill_nonce_gaps`](Self::fill_nonce_gaps) beside its
-    /// broadcast, so a released gap below a sent nonce is claimed and filled.
+    /// Like every send, the copy fills a released gap below a sent nonce beside its broadcast,
+    /// through the [`start_background_gap_fill`](Self::start_background_gap_fill) worker when one runs.
     pub async fn resend_signed(
         &self,
         tx: &Transaction,
