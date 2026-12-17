@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Started at 0.2.1; earlier releases are recorded only in git tags and commit messages.
 
+## [0.3.5] - 2026-12-17
+
+### Added
+
+- `FastWallet::start_background_gap_fill()` (on `Arc<FastWallet>`) starts a task that runs the
+  nonce-gap fill off the send path. Until now every send method ran `fill_nonce_gaps` beside
+  its broadcast and returned only after that fill: up to `broadcast_send_timeout` after its
+  own broadcast, and a definitive rejection added a second fill. While the worker runs:
+  - a send wakes it beside its broadcast, and again after a definitive rejection, and returns
+    when its own broadcast ends;
+  - `release_nonce`, `release_preheat` and `cancel_preheat` wake it as well, so a gap they
+    leave below a sent nonce is filled without a call to `fill_nonce_gaps`.
+
+  Each pass keeps the `broadcast_send_timeout` bound. A pass that fills its per-call maximum
+  of four is followed at once by another. A refused or timed-out fill leaves its gap to the
+  next wake, so the worker never retries on its own, and it sends no request while no gap
+  sits below a sent nonce. It holds the wallet weakly and ends when the wallet is dropped.
+  Aborting it can drop a wake it has already taken; once it has stopped, sends fill beside
+  their broadcast as before. Nothing changes for a wallet that does not start the worker.
+
+### Changed
+
+- The manifest no longer sets `repository` or `homepage`, and the README's dependency
+  examples use a path to a checkout of this repository.
+
 ## [0.3.4] - 2026-12-10
 
 ### Fixed
