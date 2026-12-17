@@ -20,12 +20,12 @@ High-performance EVM wallet optimized for liquidation bots and MEV applications.
 
 ```toml
 [dependencies]
-fast-wallet = { git = "https://github.com/sunoj/fast-wallet" }
+fast-wallet = { path = "lib/fast-wallet" } # a checkout of this repository
 tokio = { version = "1.35", features = ["full"] }
 alloy = { version = "1.0", features = ["rlp"] }
 
 # For maximum performance (requires C compiler):
-# fast-wallet = { git = "https://github.com/sunoj/fast-wallet", features = ["secp256k1-ffi"] }
+# fast-wallet = { path = "lib/fast-wallet", features = ["secp256k1-ffi"] }
 ```
 
 ### Signing Backend Comparison
