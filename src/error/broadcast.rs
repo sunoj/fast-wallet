@@ -1,6 +1,6 @@
 // Structured broadcast failures that survive string-based caller wrappers.
 // Exports endpoint verdicts and JSON display/parser; depends on serde and RPC redaction.
-use super::WalletError;
+use super::{is_chain_policy_refusal, WalletError};
 use crate::rpc::{endpoint_host, redact_urls};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -28,7 +28,9 @@ impl EndpointVerdict {
             WalletError::NetworkError(_)
             | WalletError::Timeout
             | WalletError::SendTimeout { .. } => EndpointFailureClass::Transport,
-            WalletError::RpcError(message) if is_forwarder_transport_error(message) => {
+            WalletError::RpcError(message)
+                if !is_chain_policy_refusal(message) && is_forwarder_transport_error(message) =>
+            {
                 EndpointFailureClass::Transport
             }
             _ => EndpointFailureClass::Rejection,

@@ -433,7 +433,13 @@ pub(crate) fn is_definitive_precheck_rejection(error: &WalletError) -> bool {
         _ => {}
     }
 
-    let message = error.to_string().to_lowercase();
+    let text = error.to_string();
+    // Matched whole and before the deny list, which would match a proxy's own envelope.
+    if crate::error::is_chain_policy_refusal(&text) {
+        return true;
+    }
+
+    let message = text.to_lowercase();
     let ambiguous = [
         "already known",
         "known transaction",

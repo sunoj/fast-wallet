@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Started at 0.2.1; earlier releases are recorded only in git tags and commit messages.
 
+## [Unreleased]
+
+### Added
+
+- `WalletError::is_chain_policy_refusal` reports whether an endpoint relayed the sequencer's
+  `Transaction rejected by chain policy` answer.
+
+### Fixed
+
+- `Transaction rejected by chain policy`, the answer of a sequencer that screens addresses
+  (Arbitrum Nitro's transaction filter), was not a definitive rejection, so each refused send
+  kept its nonce and the next send waited behind the hole. It now recycles the nonce when
+  every endpoint answers definitively. The whole node message must match; the error's `data`
+  is ignored, because an RPC proxy puts its own envelope there.
+
 ## [0.3.5] - 2026-12-17
 
 ### Added

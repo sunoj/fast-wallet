@@ -5,9 +5,11 @@ use thiserror::Error;
 
 mod broadcast;
 mod known;
+mod policy;
 pub(crate) use broadcast::matches_fee_or_gas_precheck;
 pub use broadcast::{BroadcastFailure, EndpointFailureClass, EndpointVerdict};
 pub(crate) use known::{is_already_known, is_already_known_rpc_error};
+pub(crate) use policy::is_chain_policy_refusal;
 
 /// Parse the authoritative next nonce from a recognized nonce-too-low error.
 ///
@@ -159,6 +161,21 @@ impl WalletError {
     /// `RpcError` text that may be definitive.
     pub fn is_definitive_rejection(&self) -> bool {
         crate::wallet::is_definitive_precheck_rejection(self)
+    }
+
+    /// True when at least one endpoint relayed the sequencer's chain-policy refusal: the
+    /// transaction filter screens an address the transaction touches. Sending the same
+    /// transaction again gets the same answer. This says nothing about the nonce; that is
+    /// [`is_definitive_rejection`](Self::is_definitive_rejection).
+    pub fn is_chain_policy_refusal(&self) -> bool {
+        match self {
+            Self::BroadcastFailed(failure) => failure
+                .endpoints
+                .iter()
+                .any(|verdict| is_chain_policy_refusal(&verdict.error)),
+            Self::RpcError(message) => is_chain_policy_refusal(message),
+            _ => false,
+        }
     }
 }
 
